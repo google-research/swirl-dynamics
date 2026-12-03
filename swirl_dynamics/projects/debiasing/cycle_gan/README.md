@@ -4,12 +4,12 @@
 
 Unpaired translation between two distributions of physical fields with a
 CycleGAN [1], written in JAX/Flax on top of the `swirl_dynamics` templates. The
-package is one of three debiasing baselines of `swirl_dynamics`, next to the
-rectified-flow (`../rectified_flow`) and optimal-transport
-(`../optimal_transport`) approaches, and ships the same public
-Kuramoto-Sivashinsky (KS) example: snapshots of a low-order finite-volume solver
-(domain A) are mapped onto the distribution of a pseudo-spectral solver (domain
-B) without paired samples.
+package is one of four debiasing baselines of `swirl_dynamics`, next to the
+rectified-flow (`../rectified_flow`), stochastic-interpolant
+(`../stochastic_interpolants`), and optimal-transport (`../optimal_transport`)
+approaches, and ships the same public Kuramoto-Sivashinsky (KS) example:
+snapshots of a low-order finite-volume solver (domain A) are mapped onto the
+distribution of a pseudo-spectral solver (domain B) without paired samples.
 
 ## Mathematical formulation
 

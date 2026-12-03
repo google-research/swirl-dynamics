@@ -12,12 +12,14 @@ centered (debiased) entropic transport map [5], and a Jacobian eigenvalue
 diagnostic for auditing local monotonicity [5].
 
 Within `swirl_dynamics.projects.debiasing`, this package sits alongside the
-neural unpaired translation baselines in `../rectified_flow` and `../cycle_gan`.
-It implements both a standalone non-parametric distribution-matching baseline
-and the coarse-scale statistical debiasing stage of the two-step downscaling
-framework of Wan et al. (2023) [8], evaluated on the shared 1-D
-Kuramoto-Sivashinsky (KS) benchmark comparing a low-order finite-volume solver
-against a high-resolution pseudo-spectral solver.
+neural unpaired translation baselines in `../rectified_flow`,
+`../stochastic_interpolants`, and `../cycle_gan` (its core Sinkhorn solver and
+divergence primitives have graduated to `swirl_dynamics.lib.ot`). It implements
+both a standalone non-parametric distribution-matching baseline and the
+coarse-scale statistical debiasing stage of the two-step downscaling framework
+of Wan et al. (2023) [8], evaluated on the shared 1-D Kuramoto-Sivashinsky (KS)
+benchmark comparing a low-order finite-volume solver against a high-resolution
+pseudo-spectral solver.
 
 ## Mathematical Formulation & Conventions
 
