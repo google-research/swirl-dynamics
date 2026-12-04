@@ -14,9 +14,16 @@
 
 """Two-time flow-map matching and mean-flow library."""
 
+from swirl_dynamics.lib.flow_map import backbones
 from swirl_dynamics.lib.flow_map import samplers
 
 CondDict = samplers.CondDict
+FlowMapUNet = backbones.FlowMapUNet
+FourierEmbedding = backbones.FourierEmbedding
+MergeCategoricalEmbCond = backbones.MergeCategoricalEmbCond
+MergeGuidanceEmbCond = backbones.MergeGuidanceEmbCond
+RescaledFlowMapUNet = backbones.RescaledFlowMapUNet
+RescaledMeanFlowUNet = backbones.RescaledMeanFlowUNet
 adaptive_weighted_loss = samplers.adaptive_weighted_loss
 compute_compound_velocity = samplers.compute_compound_velocity
 compute_guided_velocity_target = samplers.compute_guided_velocity_target
@@ -27,9 +34,16 @@ sample_cfg_scale = samplers.sample_cfg_scale
 sample_forward_flow_map = samplers.sample_forward_flow_map
 time_sampler_flow_map = samplers.time_sampler_flow_map
 time_sampler_mean_flow = samplers.time_sampler_mean_flow
+validate_flow_map_inputs = backbones.validate_flow_map_inputs
 
 __all__ = [
     "CondDict",
+    "FlowMapUNet",
+    "FourierEmbedding",
+    "MergeCategoricalEmbCond",
+    "MergeGuidanceEmbCond",
+    "RescaledFlowMapUNet",
+    "RescaledMeanFlowUNet",
     "adaptive_weighted_loss",
     "compute_compound_velocity",
     "compute_guided_velocity_target",
@@ -40,4 +54,5 @@ __all__ = [
     "sample_forward_flow_map",
     "time_sampler_flow_map",
     "time_sampler_mean_flow",
+    "validate_flow_map_inputs",
 ]
