@@ -15,18 +15,29 @@
 """Two-time flow-map matching and mean-flow library."""
 
 from swirl_dynamics.lib.flow_map import backbones
+from swirl_dynamics.lib.flow_map import flow_map
 from swirl_dynamics.lib.flow_map import samplers
 
 CondDict = samplers.CondDict
+ConditionalLagrangianFlowMapModel = flow_map.ConditionalLagrangianFlowMapModel
+ConditionalLagrangianSelfDistilledFlowMapModel = (
+    flow_map.ConditionalLagrangianSelfDistilledFlowMapModel
+)
 FlowMapUNet = backbones.FlowMapUNet
 FourierEmbedding = backbones.FourierEmbedding
+LagrangianFlowMapModel = flow_map.LagrangianFlowMapModel
+LagrangianSelfDistilledFlowMapModel = (
+    flow_map.LagrangianSelfDistilledFlowMapModel
+)
 MergeCategoricalEmbCond = backbones.MergeCategoricalEmbCond
 MergeGuidanceEmbCond = backbones.MergeGuidanceEmbCond
 RescaledFlowMapUNet = backbones.RescaledFlowMapUNet
 RescaledMeanFlowUNet = backbones.RescaledMeanFlowUNet
+ShapeDict = flow_map.ShapeDict
 adaptive_weighted_loss = samplers.adaptive_weighted_loss
 compute_compound_velocity = samplers.compute_compound_velocity
 compute_guided_velocity_target = samplers.compute_guided_velocity_target
+cond_sample_from_shape = flow_map.cond_sample_from_shape
 logit_normal_dist = samplers.logit_normal_dist
 sample_backward_mean_flow = samplers.sample_backward_mean_flow
 sample_cfg_interval = samplers.sample_cfg_interval
@@ -38,15 +49,21 @@ validate_flow_map_inputs = backbones.validate_flow_map_inputs
 
 __all__ = [
     "CondDict",
+    "ConditionalLagrangianFlowMapModel",
+    "ConditionalLagrangianSelfDistilledFlowMapModel",
     "FlowMapUNet",
     "FourierEmbedding",
+    "LagrangianFlowMapModel",
+    "LagrangianSelfDistilledFlowMapModel",
     "MergeCategoricalEmbCond",
     "MergeGuidanceEmbCond",
     "RescaledFlowMapUNet",
     "RescaledMeanFlowUNet",
+    "ShapeDict",
     "adaptive_weighted_loss",
     "compute_compound_velocity",
     "compute_guided_velocity_target",
+    "cond_sample_from_shape",
     "logit_normal_dist",
     "sample_backward_mean_flow",
     "sample_cfg_interval",
