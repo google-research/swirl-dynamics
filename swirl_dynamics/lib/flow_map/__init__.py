@@ -16,19 +16,45 @@
 
 from swirl_dynamics.lib.flow_map import backbones
 from swirl_dynamics.lib.flow_map import flow_map
+from swirl_dynamics.lib.flow_map import mean_flow
 from swirl_dynamics.lib.flow_map import samplers
+from swirl_dynamics.lib.flow_map import trainers
 
 CondDict = samplers.CondDict
 ConditionalLagrangianFlowMapModel = flow_map.ConditionalLagrangianFlowMapModel
 ConditionalLagrangianSelfDistilledFlowMapModel = (
     flow_map.ConditionalLagrangianSelfDistilledFlowMapModel
 )
+ConditionalLagrangianSelfDistilledFlowMapTrainer = (
+    trainers.ConditionalLagrangianSelfDistilledFlowMapTrainer
+)
+ConditionalMeanFlowModel = mean_flow.ConditionalMeanFlowModel
+ConditionalSymmetricMeanFlowModel = mean_flow.ConditionalSymmetricMeanFlowModel
+DistributedConditionalLagrangianSelfDistilledFlowMapTrainer = (
+    trainers.DistributedConditionalLagrangianSelfDistilledFlowMapTrainer
+)
+DistributedLagrangianFlowMapTrainer = (
+    trainers.DistributedLagrangianFlowMapTrainer
+)
+DistributedLagrangianSelfDistilledFlowMapTrainer = (
+    trainers.DistributedLagrangianSelfDistilledFlowMapTrainer
+)
+DistributedMeanFlowTrainer = trainers.DistributedMeanFlowTrainer
+EmaFlowMapTrainer = trainers.EmaFlowMapTrainer
+FlowMapTrainState = trainers.FlowMapTrainState
 FlowMapUNet = backbones.FlowMapUNet
 FourierEmbedding = backbones.FourierEmbedding
 LagrangianFlowMapModel = flow_map.LagrangianFlowMapModel
+LagrangianFlowMapTrainer = trainers.LagrangianFlowMapTrainer
 LagrangianSelfDistilledFlowMapModel = (
     flow_map.LagrangianSelfDistilledFlowMapModel
 )
+LagrangianSelfDistilledFlowMapTrainer = (
+    trainers.LagrangianSelfDistilledFlowMapTrainer
+)
+MeanFlowModel = mean_flow.MeanFlowModel
+MeanFlowTrainState = trainers.MeanFlowTrainState
+MeanFlowTrainer = trainers.MeanFlowTrainer
 MergeCategoricalEmbCond = backbones.MergeCategoricalEmbCond
 MergeGuidanceEmbCond = backbones.MergeGuidanceEmbCond
 RescaledFlowMapUNet = backbones.RescaledFlowMapUNet
@@ -51,10 +77,24 @@ __all__ = [
     "CondDict",
     "ConditionalLagrangianFlowMapModel",
     "ConditionalLagrangianSelfDistilledFlowMapModel",
+    "ConditionalLagrangianSelfDistilledFlowMapTrainer",
+    "ConditionalMeanFlowModel",
+    "ConditionalSymmetricMeanFlowModel",
+    "DistributedConditionalLagrangianSelfDistilledFlowMapTrainer",
+    "DistributedLagrangianFlowMapTrainer",
+    "DistributedLagrangianSelfDistilledFlowMapTrainer",
+    "DistributedMeanFlowTrainer",
+    "EmaFlowMapTrainer",
+    "FlowMapTrainState",
     "FlowMapUNet",
     "FourierEmbedding",
     "LagrangianFlowMapModel",
+    "LagrangianFlowMapTrainer",
     "LagrangianSelfDistilledFlowMapModel",
+    "LagrangianSelfDistilledFlowMapTrainer",
+    "MeanFlowModel",
+    "MeanFlowTrainState",
+    "MeanFlowTrainer",
     "MergeCategoricalEmbCond",
     "MergeGuidanceEmbCond",
     "RescaledFlowMapUNet",
