@@ -359,24 +359,24 @@ class Fno2d(nn.Module):
     kernel_sz = (1,) * len(grid_size)
 
     x = jnp.concatenate([x, grid], axis=-1)
-    x = nn.Dense(widths[0])(x)
+    x = nn.Dense(widths[0])(x)  # pyrefly: ignore[bad-argument-type]
 
     for i in range(4):
       h1 = SpectralConv(
           in_channels=x.shape[-1],
-          out_channels=widths[i + 1],
+          out_channels=widths[i + 1],  # pyrefly: ignore[bad-argument-type]
           domain_size=self.domain_size,
           num_modes=tuple(modes[i]),
           fft_norm=self.fft_norm,
           weights_dtype=self.param_dtype,
       )(x)
-      h2 = nn.Conv(features=widths[i + 1], kernel_size=kernel_sz)(x)
+      h2 = nn.Conv(features=widths[i + 1], kernel_size=kernel_sz)(x)  # pyrefly: ignore[bad-argument-type]
       x = h1 + h2
       if i < 3:
         x = self.act_fn(x)
 
-    x = self.act_fn(nn.Dense(features=widths[-1] * 2)(x))
-    x = self.act_fn(nn.Dense(features=widths[-1] * 2)(x))
+    x = self.act_fn(nn.Dense(features=widths[-1] * 2)(x))  # pyrefly: ignore[bad-argument-type]
+    x = self.act_fn(nn.Dense(features=widths[-1] * 2)(x))  # pyrefly: ignore[bad-argument-type]
     x = nn.Dense(features=self.out_channels)(x)
     return x
 
