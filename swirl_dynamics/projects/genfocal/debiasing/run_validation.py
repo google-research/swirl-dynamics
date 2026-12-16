@@ -18,10 +18,13 @@ import functools
 import json
 import logging
 from os import path as osp
+from typing import Any
 
 from absl import app
 from absl import flags
 import jax
+from jax.experimental import multihost_utils
+import jax.numpy as jnp
 import ml_collections
 from ml_collections import config_flags
 import numpy as np
@@ -29,9 +32,11 @@ from swirl_dynamics.data import hdf5_utils
 from swirl_dynamics.projects.genfocal.debiasing import dataloaders
 from swirl_dynamics.projects.genfocal.debiasing import evaluation_metrics as metrics
 from swirl_dynamics.projects.genfocal.debiasing import inference_utils
+from swirl_dynamics.projects.genfocal.debiasing import sampling
 from swirl_dynamics.projects.genfocal.debiasing import trainers
 from swirl_dynamics.projects.genfocal.debiasing import utils
 import tensorflow as tf
+
 
 FLAGS = flags.FLAGS
 
@@ -69,6 +74,15 @@ def evaluation_pipeline(
         "v_component_of_wind_850",
     ),
     num_sampling_steps: int = 100,
+    overlap_days: int = 0,
+    use_parallel_sampling: bool = False,
+    solver_type: sampling.SolverType = "rk4",
+    blend_mode: sampling.BlendMode = "uniform",
+    micro_batch_size: int = 1,
+    max_segments_per_device: int | None = None,
+    gather_slab_size: int = 8,
+    use_ema: bool = False,
+    cond_dtype: Any = jnp.float32,
 ) -> dict[str, dict[str, dict[str, jax.Array]]]:
   """The evaluation pipeline.
 
@@ -94,6 +108,23 @@ def evaluation_pipeline(
     batch_size_eval: The batch size for the evaluation.
     variables: Names of physical fields that are saved in the files.
     num_sampling_steps: The number of sampling steps for solving the ODE.
+    overlap_days: Number of overlapping days between consecutive segments for
+      time-coherent MultiFlow debiasing (`0 <= overlap_days <= L // 2`). Setting
+      `overlap_days > 0` activates `DebiasingTrajectorySamplerParallel`.
+    use_parallel_sampling: Explicitly activates
+      `DebiasingTrajectorySamplerParallel` even when `overlap_days == 0`.
+    solver_type: Explicit ODE integrator for parallel mode (`"euler"`, `"heun"`,
+      or `"rk4"`).
+    blend_mode: Overlap blending profile for parallel mode (`"uniform"`,
+      `"linear"`, or `"cosine"`).
+    micro_batch_size: Local micro-batch size per device in parallel mode.
+    max_segments_per_device: Optional cap on segments per device per
+      super-window in parallel mode.
+    gather_slab_size: Number of local segments gathered per `process_allgather`
+      slab in parallel mode.
+    use_ema: If True, extracts EMA model weights from the checkpoint.
+    cond_dtype: Dtype for replicated climatology conditioning tables in parallel
+      mode (e.g., `"float32"` or `"bfloat16"`).
 
   Returns:
     A dictionary with the data both input and output with their corresponding
@@ -137,81 +168,140 @@ def evaluation_pipeline(
     return {}
   logging.info("Model loaded.")
 
-  # Instantiating the sampling function.
-  sampling_from_batch_partial = functools.partial(
-      inference_utils.sampling_from_batch,
-      model=model,
-      trained_state=trained_state,
-      num_sampling_steps=num_sampling_steps,
-      time_chunk_size=config.time_batch_size,  # This is the time chunk size.
-      time_to_channel=config.get("time_to_channel", default=True),
-      reverse_flow=False,
-  )
+  if overlap_days is None:
+    overlap_days = 0
+  if overlap_days < 0:
+    raise ValueError(f"`overlap_days` must be >= 0, got {overlap_days}.")
 
-  logging.info("Pmapping the sampling function.")
-  parallel_sampling_fn = jax.pmap(
-      sampling_from_batch_partial, in_axes=0, out_axes=0
-  )
-
-  logging.info("Building the data loader.")
-  eval_dataloader = dataloaders.build_inference_dataloader(
-      config=config,
-      config_eval=config_eval,
-      batch_size=batch_size_eval * num_devices,
-      lens2_member_indexer=lens2_member_indexer,
-      lens2_variable_names=lens2_variable_names,
-      era5_variables=era5_variables,  # pyrefly: ignore[bad-argument-type]
-      date_range=date_range,
-      regime="eval",
-  )
-
-  input_list = []
-  target_list = []
-  output_list = []
-  time_stamps = []
-
-  # TODO: These are hardcoded for now. To be changed.
-  n_lon = 240
-  n_lat = 121
-  n_field = len(variables)
-  par_keys = ("channel:mean", "channel:std", "output_mean", "output_std", "x_0")
-
-  logging.info("Batch size per device: %d", batch_size_eval)
-
-  for ii, batch in enumerate(eval_dataloader):
-
-    logging.info("Iteration: %d", ii)
-
-    # Saves the time stamps, regardless of whether the checkpoint exists or not.
-    time_stamps.append(batch["input_time_stamp"])
-
-    # Running the inference loop.
-    batch_par = {key: batch[key] for key in par_keys}
-    parallel_batch = jax.tree.map(
-        lambda x: x.reshape(
-            (
-                num_devices,
-                -1,
-            )
-            + x.shape[1:]
-        ),
-        batch_par,
+  if overlap_days > 0 or use_parallel_sampling:
+    logging.info(
+        "Running time-coherent parallel MultiFlow validation "
+        "(overlap_days=%d, solver=%s, blend=%s).",
+        overlap_days,
+        solver_type,
+        blend_mode,
+    )
+    segment_length = int(config.time_batch_size)
+    input_loader = sampling.DebiasingInputLoader.from_configs(
+        config=config,
+        config_eval=config_eval,
+        lens2_member_indexer=lens2_member_indexer,
+        lens2_variable_names=lens2_variable_names,
+        era5_variables=era5_variables,
+        date_range=date_range,
+        reverse_flow=False,
+        load_target=True,
+        max_lookahead_days=max(0, segment_length - 1),
+    )
+    model_variables = inference_utils.extract_model_variables(
+        trained_state, use_ema=use_ema
+    )
+    default_time_to_channel = not bool(config.get("use_3d_model", False))
+    time_to_channel = config.get("time_to_channel", None)
+    if time_to_channel is None:
+      time_to_channel = default_time_to_channel
+    sampler = sampling.DebiasingTrajectorySamplerParallel(
+        input_loader=input_loader,
+        flow_model=model.flow_model,
+        model_variables=model_variables,
+        segment_length=segment_length,
+        overlap_days=overlap_days,
+        num_sampling_steps=num_sampling_steps,
+        solver_type=solver_type,
+        blend_mode=blend_mode,
+        time_to_channel=time_to_channel,
+        reverse_flow=False,
+        micro_batch_size=micro_batch_size,
+        max_segments_per_device=max_segments_per_device,
+        gather_slab_size=gather_slab_size,
+        cond_dtype=cond_dtype,
+    )
+    sample_dict = sampler.sample_trajectory()
+    output_array = sample_dict["output_array"]
+    time_stamps_array = sample_dict["time_stamps"]
+    input_array, target_array = input_loader.load_input_and_target_arrays()
+  else:
+    # Instantiating the sampling function.
+    sampling_from_batch_partial = functools.partial(
+        inference_utils.sampling_from_batch,
+        model=model,
+        trained_state=trained_state,
+        num_sampling_steps=num_sampling_steps,
+        time_chunk_size=config.time_batch_size,  # This is the time chunk size.
+        time_to_channel=config.get("time_to_channel", default=True),
+        reverse_flow=False,
     )
 
-    # Running the parallel sampling and saving the output.
-    samples = np.array(parallel_sampling_fn(parallel_batch))
-    samples = samples.reshape((-1, n_lon, n_lat, n_field))
+    logging.info("Pmapping the sampling function.")
+    parallel_sampling_fn = jax.pmap(
+        sampling_from_batch_partial, in_axes=0, out_axes=0
+    )
 
-    input_samples = batch["x_0"] * batch["input_std"] + batch["input_mean"]
-    target_samples = batch["x_1"] * batch["output_std"] + batch["output_mean"]
-    output_list.append(samples)
-    target_list.append(target_samples)
-    input_list.append(input_samples)
+    logging.info("Building the data loader.")
+    eval_dataloader = dataloaders.build_inference_dataloader(
+        config=config,
+        config_eval=config_eval,
+        batch_size=batch_size_eval * num_devices,
+        lens2_member_indexer=lens2_member_indexer,
+        lens2_variable_names=lens2_variable_names,
+        era5_variables=era5_variables,  # pyrefly: ignore[bad-argument-type]
+        date_range=date_range,
+        regime="eval",
+    )
 
-  output_array = np.concatenate(output_list, axis=0)
-  input_array = np.concatenate(input_list, axis=0)
-  target_array = np.concatenate(target_list, axis=0)
-  time_stamps_array = np.concatenate(time_stamps, axis=0).reshape((-1,))
+    input_list = []
+    target_list = []
+    output_list = []
+    time_stamps = []
+
+    # TODO: These are hardcoded for now. To be changed.
+    n_lon = 240
+    n_lat = 121
+    n_field = len(variables)
+    par_keys = (
+        "channel:mean",
+        "channel:std",
+        "output_mean",
+        "output_std",
+        "x_0",
+    )
+
+    logging.info("Batch size per device: %d", batch_size_eval)
+
+    for ii, batch in enumerate(eval_dataloader):
+
+      logging.info("Iteration: %d", ii)
+
+      # Saves the time stamps, regardless of whether the checkpoint exists.
+      time_stamps.append(batch["input_time_stamp"])
+
+      # Running the inference loop.
+      batch_par = {key: batch[key] for key in par_keys}
+      parallel_batch = jax.tree.map(
+          lambda x: x.reshape(
+              (
+                  num_devices,
+                  -1,
+              )
+              + x.shape[1:]
+          ),
+          batch_par,
+      )
+
+      # Running the parallel sampling and saving the output.
+      samples = np.array(parallel_sampling_fn(parallel_batch))
+      samples = samples.reshape((-1, n_lon, n_lat, n_field))
+
+      input_samples = batch["x_0"] * batch["input_std"] + batch["input_mean"]
+      target_samples = batch["x_1"] * batch["output_std"] + batch["output_mean"]
+      output_list.append(samples)
+      target_list.append(target_samples)
+      input_list.append(input_samples)
+
+    output_array = np.concatenate(output_list, axis=0)
+    input_array = np.concatenate(input_list, axis=0)
+    target_array = np.concatenate(target_list, axis=0)
+    time_stamps_array = np.concatenate(time_stamps, axis=0).reshape((-1,))
 
   # Computing metrics.
   transport_error = np.mean(
@@ -241,16 +331,17 @@ def evaluation_pipeline(
   )
 
   # Saving evaluation snapshots in Zarr format.
-  utils.save_data_in_zarr(
-      time_stamps_array,
-      input_array,
-      output_array,
-      model_dir,
-      workdir_path,
-      lens2_indexer,
-      target_array,
-      time_chunk=128,
-  )
+  if jax.process_index() == 0:
+    utils.save_data_in_zarr(
+        time_stamps_array,
+        input_array,
+        output_array,
+        model_dir,
+        workdir_path,
+        lens2_indexer,
+        target_array,
+        time_chunk=128,
+    )
 
   return err_dict  # pyrefly: ignore[bad-return]
 
@@ -341,11 +432,45 @@ def main(argv):
     # Recall that lens2_member_indexer is a tuple of dictionaries.
     for index_member in lens2_member_indexer_tuple:
 
-      path_zarr = f"{workdir}/debiasing_lens2_to_era5_xm_{xm}_{idx_exp}_{index_member}.zarr"
-      if tf.io.gfile.exists(path_zarr):
+      path_zarr = (
+          f"{workdir}/debiasing_lens2_to_era5_xm_{xm}_{idx_exp}_"
+          f"{index_member}.zarr"
+      )
+      local_exists = (
+          tf.io.gfile.exists(path_zarr) if jax.process_index() == 0 else False
+      )
+      zarr_exists = (
+          bool(multihost_utils.broadcast_one_to_all(np.asarray(local_exists)))
+          if jax.process_count() > 1
+          else local_exists
+      )
+      if zarr_exists:
         logging.info("File %s already exists, skipping", path_zarr)
       else:
         print("Evaluating on CMIP dataset indexer: ", index_member)
+        overlap_days = config_eval.get("overlap_days", default=0)
+        if overlap_days is None:
+          overlap_days = 0
+        if overlap_days < 0:
+          raise ValueError(f"`overlap_days` must be >= 0, got {overlap_days}.")
+        use_parallel_sampling = config_eval.get(
+            "use_parallel_sampling", default=False
+        )
+        parallel_kwargs: dict[str, Any] = {}
+        if overlap_days > 0 or use_parallel_sampling:
+          parallel_kwargs = dict(
+              overlap_days=overlap_days,
+              use_parallel_sampling=use_parallel_sampling,
+              solver_type=config_eval.get("solver_type", default="rk4"),
+              blend_mode=config_eval.get("blend_mode", default="uniform"),
+              micro_batch_size=config_eval.get("micro_batch_size", default=1),
+              max_segments_per_device=config_eval.get(
+                  "max_segments_per_device", default=None
+              ),
+              gather_slab_size=config_eval.get("gather_slab_size", default=8),
+              use_ema=config_eval.get("use_ema", default=False),
+              cond_dtype=config_eval.get("cond_dtype", default="float32"),
+          )
         err_dict_global[xm][idx_exp][index_member] = evaluation_pipeline(
             model_dir=model_dir_idx,
             config_eval=config_eval,
@@ -359,13 +484,21 @@ def main(argv):
             lens2_variable_names=lens2_variable_names,
             era5_variables=era5_variables,
             num_sampling_steps=num_sampling_steps,
+            **parallel_kwargs,
         )
 
     # Save all the error into a file.
     logging.info("Saving the error dictionary")
     if jax.process_index() == 0:
       hdf5_utils.save_array_dict(workdir + "/err_dict.hdf5", err_dict_global)
+    if jax.process_count() > 1:
+      multihost_utils.sync_global_devices(
+          f"validation_err_dict_saved_{xm}_{idx_exp}"
+      )
 
 
 if __name__ == "__main__":
-  app.run(main)
+  # Provide access to --jax_backend_target and --jax_xla_backend flags.
+  jax.config.config_with_absl()
+  handler = app.run
+  handler(main)
