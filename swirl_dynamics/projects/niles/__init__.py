@@ -14,8 +14,10 @@
 
 """Neural Ideal Large Eddy Simulation (NiLES) in `swirl_dynamics`."""
 
+from swirl_dynamics.projects.niles import metrics
 from swirl_dynamics.projects.niles import sde_solvers
 
 __all__ = [
+    "metrics",
     "sde_solvers",
 ]
