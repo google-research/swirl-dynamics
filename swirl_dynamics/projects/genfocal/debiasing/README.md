@@ -32,6 +32,10 @@ The functionality of the other files is summarized below:
   - `inference_utils.py`: This file contains several utility functions for
   building the different dataloaders from the configuration files and for
   performing sampling using an ODE solver.
+  - `sampling.py`: This file implements Hierarchical Sharded MultiFlow
+  (`ParallelMultiFlowSolver`, `DebiasingInputLoader`, and
+  `DebiasingTrajectorySamplerParallel`) for long-horizon time-coherent parallel
+  debiasing across overlapping temporal segments.
   - `pygrain_transforms.py`: This file contains all the transformations
   necessary to build the dataloaders. They allow for extra flexibility,
   particularly when normalizing the data by the climatology.
@@ -161,6 +165,49 @@ used above) by running:
 mkdir -p inference_folder/
 python run_inference.py --workdir=inference_folder --config=configs/config_inference_lens2_to_era5.py
 ```
+
+#### Long-Horizon Time-Coherent Parallel Debiasing
+
+By default, legacy `run_inference.py` integrates disjoint `time_batch_size`-day
+chunks independently, which can introduce boundary discontinuities between
+chunks. To enforce temporal coherence over arbitrarily long horizons (multi-year
+to 140-year trajectories), enable the MultiFlow sampler (`sampling.py`) by
+setting `overlap_days > 0` (with `0 <= overlap_days <= time_batch_size // 2`)
+and/or `use_parallel_sampling = True` in your inference config (see
+`configs/config_inference_parallel_lens2_to_era5.py`):
+
+```bash
+mkdir -p inference_parallel_folder/
+python run_inference.py --workdir=inference_parallel_folder \
+  --config=configs/config_inference_parallel_lens2_to_era5.py
+```
+
+Key options in `sampling.py`:
+
+- `overlap_days`: Overlapping days between adjacent segments (e.g., `2` for
+  `time_batch_size = 8`). Velocity predictions on overlapping days are
+  consolidated across intra-device and inter-device (`jax.lax.ppermute`)
+  boundaries at every ODE stage.
+- `solver_type`: Explicit integrator (`"rk4"`, `"heun"`, or `"euler"`).
+- `blend_mode`: Overlap blending weights (`"uniform"`, `"linear"`, or
+  `"cosine"`).
+- `micro_batch_size`: Number of local segments evaluated per `jax.lax.scan` step
+  on each device.
+- `max_segments_per_device`: Optional super-window cap per device. Leave `None`
+  for a single exact bidirectional solve, or set a positive multiple of
+  `micro_batch_size` (e.g., `64`, the default in the parallel inference
+  configs) for bounded-HBM/RAM super-windowed runs coupled by causal
+  left-boundary velocity pinning (guaranteeing exact $C^0$ boundary continuity
+  across super-window seams while truncating backward-in-time coupling) with
+  per-window HDF5 resume checkpoints and chunk-aligned Zarr writes.
+- `use_ema`: Optionally use EMA weights from the training checkpoint.
+
+Note on ODE endpoint parity: `DebiasingTrajectorySamplerParallel` defaults to
+`tspan = jnp.linspace(0.0, 1.0, num_sampling_steps + 1)` to integrate the full
+unit interval `[0.0, 1.0]`, whereas legacy `inference_utils.sampling_from_batch`
+uses `jnp.arange(0.0, 1.0, 1.0 / num_sampling_steps)` (stopping at `1 - 1/N`).
+Pass an explicit `tspan` to `DebiasingTrajectorySamplerParallel` when comparing
+against legacy `overlap_days = 0` outputs.
 
 If you run several of these scripts in parallel to debias different LENS2
 members, you will need to aggregate the results manually. This is because the
