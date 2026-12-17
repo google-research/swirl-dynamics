@@ -27,16 +27,20 @@ import functools
 import json
 import logging
 from os import path as osp
+from typing import Any
 
 from absl import app
 from absl import flags
 import jax
+from jax.experimental import multihost_utils
+import jax.numpy as jnp
 import ml_collections
 from ml_collections import config_flags
 import numpy as np
 from swirl_dynamics.data import hdf5_utils
 from swirl_dynamics.projects.genfocal.debiasing import dataloaders
 from swirl_dynamics.projects.genfocal.debiasing import inference_utils
+from swirl_dynamics.projects.genfocal.debiasing import sampling
 from swirl_dynamics.projects.genfocal.debiasing import trainers
 from swirl_dynamics.projects.genfocal.debiasing import utils
 import tensorflow as tf
@@ -74,11 +78,24 @@ def inference_pipeline(
     ),
     num_sampling_steps: int = 100,
     reverse_flow: bool = False,
+    overlap_days: int = 0,
+    use_parallel_sampling: bool = False,
+    solver_type: sampling.SolverType = "rk4",
+    blend_mode: sampling.BlendMode = "uniform",
+    micro_batch_size: int = 1,
+    max_segments_per_device: int | None = None,
+    gather_slab_size: int = 8,
+    use_ema: bool = False,
+    cond_dtype: Any = jnp.float32,
+    store_path: str | None = None,
+    time_chunk: int = 128,
 ) -> dict[str, np.ndarray]:
   """The evaluation pipeline.
 
   This function is used to run the inference pipeline. It loads the model,
-  builds the dataloader, runs the inference loop and saves the results to disk.
+  builds the dataloader (or parallel time-coherent MultiFlow sampler when
+  `overlap_days > 0` or `use_parallel_sampling=True`), runs the inference loop,
+  and saves intermediate checkpoints (and optionally streams directly to Zarr).
 
   Args:
     model_dir: The directory with the model to infer.
@@ -89,15 +106,36 @@ def inference_pipeline(
     era5_variables: The names of the variables in the ERA5 dataset.
     date_range: The date range for the evaluation.
     verbose: Whether to print the config file.
-    batch_size_eval: The batch size for the evaluation.
+    batch_size_eval: The batch size for the evaluation (legacy `pmap` mode).
     variables: Names of physical fields.
     num_sampling_steps: The number of sampling steps for solving the ODE.
     reverse_flow: Whether to reverse the flow. If True, it debiases ERA5 to
       LENS2. If False, it debiases LENS2 to ERA5.
+    overlap_days: Number of overlapping days between consecutive segments for
+      time-coherent MultiFlow debiasing (`0 <= overlap_days <= L // 2`). Setting
+      `overlap_days > 0` activates `DebiasingTrajectorySamplerParallel`.
+    use_parallel_sampling: Explicitly activates
+      `DebiasingTrajectorySamplerParallel` even when `overlap_days == 0`.
+    solver_type: Explicit ODE integrator for parallel mode (`"euler"`, `"heun"`,
+      or `"rk4"`).
+    blend_mode: Overlap blending profile for parallel mode (`"uniform"`,
+      `"linear"`, or `"cosine"`).
+    micro_batch_size: Local micro-batch size per device in parallel mode.
+    max_segments_per_device: Optional cap on segments per device per
+      super-window in parallel mode.
+    gather_slab_size: Number of local segments gathered per `process_allgather`
+      slab in parallel mode.
+    use_ema: If True, extracts EMA model weights from the checkpoint.
+    cond_dtype: Dtype for replicated climatology conditioning tables in parallel
+      mode (e.g., `"float32"` or `"bfloat16"`).
+    store_path: Optional Zarr path for direct chunk-aligned streaming in
+      parallel mode.
+    time_chunk: Zarr time chunk size when `store_path` is provided.
 
   Returns:
-    A dictionary with the data both input and output with their corresponding
-    time stamps.
+    A dictionary with `"time_stamps"` and `"output_array"` (unless `store_path`
+    is set in parallel mode, in which case `"time_stamps"` is returned after
+    streaming directly to `store_path`).
   """
   del verbose  # Not used for now.
 
@@ -128,6 +166,81 @@ def inference_pipeline(
     print(f"Could not load checkpoint from {model_dir}/checkpoints.")
     return {}
   logging.info("Model loaded")
+
+  if overlap_days is None:
+    overlap_days = 0
+  if overlap_days < 0:
+    raise ValueError(f"`overlap_days` must be >= 0, got {overlap_days}.")
+
+  if overlap_days > 0 or use_parallel_sampling:
+    logging.info(
+        "Running time-coherent parallel MultiFlow debiasing "
+        "(global_devices=%d, local_devices=%d, overlap_days=%d, solver=%s, "
+        "blend=%s, micro_batch=%d, max_k=%s).",
+        jax.device_count(),
+        num_devices,
+        overlap_days,
+        solver_type,
+        blend_mode,
+        micro_batch_size,
+        max_segments_per_device,
+    )
+    segment_length = int(config.time_batch_size)
+    input_loader = sampling.DebiasingInputLoader.from_configs(
+        config=config,
+        config_eval=config_eval,
+        lens2_member_indexer=lens2_member_indexer,
+        lens2_variable_names=lens2_variable_names,
+        era5_variables=era5_variables,
+        date_range=date_range,
+        reverse_flow=reverse_flow,
+        load_target=False,
+        max_lookahead_days=max(0, segment_length - 1),
+    )
+    model_variables = inference_utils.extract_model_variables(
+        trained_state, use_ema=use_ema
+    )
+    default_time_to_channel = not bool(config.get("use_3d_model", False))
+    time_to_channel = config.get("time_to_channel", None)
+    if time_to_channel is None:
+      time_to_channel = default_time_to_channel
+    sampler = sampling.DebiasingTrajectorySamplerParallel(
+        input_loader=input_loader,
+        flow_model=model.flow_model,
+        model_variables=model_variables,
+        segment_length=segment_length,
+        overlap_days=overlap_days,
+        num_sampling_steps=num_sampling_steps,
+        solver_type=solver_type,
+        blend_mode=blend_mode,
+        time_to_channel=time_to_channel,
+        reverse_flow=reverse_flow,
+        micro_batch_size=micro_batch_size,
+        max_segments_per_device=max_segments_per_device,
+        gather_slab_size=gather_slab_size,
+        cond_dtype=cond_dtype,
+    )
+    model_parts = [p for p in model_dir.rstrip("/").split("/") if p]
+    model_tag = "_".join(model_parts[-2:]) if model_parts else "model"
+    direction_prefix = "era5_to_lens2" if reverse_flow else "lens2_to_era5"
+    ckpt_dir = osp.join(
+        workdir_path,
+        "window_checkpoints",
+        f"{direction_prefix}_{model_tag}_{input_loader.member_name}",
+    )
+    if store_path is not None:
+      sampler.generate_and_save(
+          store_path=store_path,
+          variables=variables,
+          time_chunk=time_chunk,
+          checkpoint_dir=ckpt_dir,
+          member_tag=input_loader.member_name,
+      )
+      return {"time_stamps": input_loader.time_coords}
+    return sampler.sample_trajectory(
+        checkpoint_dir=ckpt_dir,
+        member_tag=input_loader.member_name,
+    )
 
   sampling_from_batch_partial = functools.partial(
       inference_utils.sampling_from_batch,
@@ -283,6 +396,21 @@ def main(argv):
 
   num_sampling_steps = config.get("num_sampling_steps", default=100)
   logging.info("Using %d discretization steps.", num_sampling_steps)
+  overlap_days = config.get("overlap_days", default=0)
+  if overlap_days is None:
+    overlap_days = 0
+  if overlap_days < 0:
+    raise ValueError(f"`overlap_days` must be >= 0, got {overlap_days}.")
+  use_parallel_sampling = config.get("use_parallel_sampling", default=False)
+  solver_type = config.get("solver_type", default="rk4")
+  blend_mode = config.get("blend_mode", default="uniform")
+  micro_batch_size = config.get("micro_batch_size", default=1)
+  max_segments_per_device = config.get("max_segments_per_device", default=None)
+  gather_slab_size = config.get("gather_slab_size", default=8)
+  use_ema = config.get("use_ema", default=False)
+  cond_dtype = config.get("cond_dtype", default="float32")
+  time_chunk = config.get("time_chunk", default=128)
+  parallel_mode = overlap_days > 0 or use_parallel_sampling
 
   for lens2_indexer in lens2_member_indexer:
     logging.info("Evaluating on CMIP dataset indexer: %s", lens2_indexer)
@@ -295,9 +423,37 @@ def main(argv):
     # Checking that the file wasn't already saved.
     path_zarr = f"{workdir}/debiasing_{prefix_path}_{index_member}.zarr"
 
-    if tf.io.gfile.exists(path_zarr):
+    if jax.process_index() == 0:
+      local_exists = (
+          sampling.is_zarr_complete(path_zarr)
+          if parallel_mode
+          else tf.io.gfile.exists(path_zarr)
+      )
+    else:
+      local_exists = False
+    zarr_exists = (
+        bool(multihost_utils.broadcast_one_to_all(np.asarray(local_exists)))
+        if jax.process_count() > 1
+        else local_exists
+    )
+    if zarr_exists:
       logging.info("File %s already exists, skipping", path_zarr)
     else:
+      parallel_kwargs: dict[str, Any] = {}
+      if parallel_mode:
+        parallel_kwargs = dict(
+            overlap_days=overlap_days,
+            use_parallel_sampling=use_parallel_sampling,
+            solver_type=solver_type,
+            blend_mode=blend_mode,
+            micro_batch_size=micro_batch_size,
+            max_segments_per_device=max_segments_per_device,
+            gather_slab_size=gather_slab_size,
+            use_ema=use_ema,
+            cond_dtype=cond_dtype,
+            store_path=path_zarr,
+            time_chunk=time_chunk,
+        )
       # Runs the inference pipeline on a single LENS2 member.
       data_dict = inference_pipeline(
           model_dir=model_dir,
@@ -313,9 +469,10 @@ def main(argv):
           era5_variables=era5_variables,
           num_sampling_steps=num_sampling_steps,
           reverse_flow=reverse_flow,
+          **parallel_kwargs,
       )
 
-      if jax.process_index() == 0:
+      if not parallel_mode and data_dict and jax.process_index() == 0:
         logging.info("Saving data in Zarr format")
 
         print(f"Shape of time stamps {data_dict['time_stamps'].shape}")
@@ -329,9 +486,12 @@ def main(argv):
         )
 
         ds = xr.Dataset(ds)
-        ds = ds.chunk(
-            {"time": 128, "longitude": -1, "latitude": -1, "variables": -1}
-        )
+        ds = ds.chunk({
+            "time": time_chunk,
+            "longitude": -1,
+            "latitude": -1,
+            "variables": -1,
+        })
         ds.to_zarr(path_zarr)
         logging.info("Data saved in Zarr format in %s", path_zarr)
 
