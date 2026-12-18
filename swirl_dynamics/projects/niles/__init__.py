@@ -16,12 +16,14 @@
 
 from swirl_dynamics.projects.niles import data_pipelines
 from swirl_dynamics.projects.niles import metrics
+from swirl_dynamics.projects.niles import networks
 from swirl_dynamics.projects.niles import plot_figures
 from swirl_dynamics.projects.niles import sde_solvers
 
 __all__ = [
     "data_pipelines",
     "metrics",
+    "networks",
     "plot_figures",
     "sde_solvers",
 ]
