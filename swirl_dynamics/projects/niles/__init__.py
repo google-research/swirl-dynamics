@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Neural Ideal Large Eddy Simulation (NiLES) in `swirl_dynamics`."""
+"""Neural Ideal Large Eddy Simulation (NiLES) in `swirl_dynamics`.
+
+Submodules requiring the optional `swirl_fem` package are intentionally not
+imported eagerly so pure-JAX utilities remain importable without `swirl_fem`.
+"""
 
 from swirl_dynamics.projects.niles import data_pipelines
 from swirl_dynamics.projects.niles import metrics
