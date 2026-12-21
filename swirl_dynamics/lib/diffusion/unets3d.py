@@ -453,6 +453,8 @@ class UNet3d(nn.Module):
       attention layers.
     cond_resize_method: Resize method for channel-wise conditioning.
     cond_embed_dim: Embedding dimension for channel-wise conditioning.
+    cond_merging_fn: Flax module class that merges channel-wise conditioning
+      into the main input.
     ffn_type: Type of feed-forward network for attention blocks.
     precision: Precision for attention blocks.
     dtype: Data type of the input/output.
@@ -476,6 +478,7 @@ class UNet3d(nn.Module):
   normalize_qk: bool = False
   cond_resize_method: str = "cubic"
   cond_embed_dim: int = 128
+  cond_merging_fn: type[unets.MergeChannelCond] = unets.InterpConvMerge
   ffn_type: Literal["dense", "swiglu", "geglu"] = "dense"
   precision: PrecisionLike = None
   dtype: DTypeLike = jnp.float32
@@ -555,7 +558,7 @@ class UNet3d(nn.Module):
     # Merges the conditional inputs to the main input. The conditional inputs
     # are resized to match the spatial shape of the main input.
     cond = {} if cond is None else cond
-    x = unets.InterpConvMerge(
+    x = self.cond_merging_fn(
         embed_dim=self.cond_embed_dim,
         resize_method=self.cond_resize_method,
         kernel_size=(3, 3),

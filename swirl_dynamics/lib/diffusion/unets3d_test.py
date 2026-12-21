@@ -16,6 +16,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+from swirl_dynamics.lib.diffusion import unets
 from swirl_dynamics.lib.diffusion import unets3d
 
 
@@ -51,7 +52,11 @@ class Unets3dTest(parameterized.TestCase):
     )
     self.assertEqual(out.shape, x.shape)
 
-  def test_unets3d_with_channelwise_cond_output_shape(self):
+  @parameterized.parameters(
+      unets.InterpConvMerge,
+      unets.AxialMLPInterpConvMerge,
+  )
+  def test_unets3d_with_channelwise_cond_output_shape(self, cond_merging_fn):
     x = jnp.ones((2, 5, 33, 16, 4))
     cond = {
         "channel:cond1": jax.random.normal(
@@ -72,8 +77,9 @@ class Unets3dTest(parameterized.TestCase):
         num_heads=2,
         cond_resize_method="cubic",
         cond_embed_dim=32,
+        cond_merging_fn=cond_merging_fn,
     )
-    out, _ = network.init_with_output(
+    out, variables = network.init_with_output(
         jax.random.PRNGKey(0),
         x,
         sigma=jnp.ones((2,)),
@@ -81,6 +87,7 @@ class Unets3dTest(parameterized.TestCase):
         is_training=True,
     )
     self.assertEqual(out.shape, x.shape)
+    self.assertIn(f"{cond_merging_fn.__name__}_0", variables["params"])
 
   def test_unets3d_bf16(self):
     # Create a UNet3d model with bfloat16 dtype and float32 param_dtype.
