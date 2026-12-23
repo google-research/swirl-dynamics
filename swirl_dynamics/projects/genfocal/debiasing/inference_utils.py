@@ -14,8 +14,11 @@
 
 """Utility functions for inference."""
 
+from collections.abc import Mapping
 import functools
+from typing import Any
 
+import flax
 import jax
 import jax.numpy as jnp
 import ml_collections
@@ -24,6 +27,61 @@ from swirl_dynamics.lib.solvers import ode as ode_solvers
 from swirl_dynamics.projects.genfocal.debiasing import models as reflow_models
 from swirl_dynamics.templates import models
 from swirl_dynamics.templates import train_states
+
+
+def extract_model_variables(
+    trained_state: train_states.BasicTrainState,
+    use_ema: bool = False,
+) -> train_states.FrozenVariableDict:
+  """Extracts Flax model variables from a restored train state.
+
+  Supports both `BasicTrainState` and `ReFlowTrainState`, as well as Orbax
+  restores where `ema_state` is materialized as a raw dictionary instead of an
+  `optax.EmaState`.
+
+  Args:
+    trained_state: Restored train state containing model parameters.
+    use_ema: If True, extracts EMA parameters from `trained_state.ema_state`.
+
+  Returns:
+    Frozen variable dictionary containing `"params"` and any `flax_mutables`.
+
+  Raises:
+    ValueError: If `use_ema=True` but `ema_state` is absent, `None`, missing
+      the `'ema'` entry/attribute, or has `ema=None`.
+  """
+  if not use_ema:
+    if trained_state.flax_mutables is None:
+      return flax.core.freeze(dict(params=trained_state.params))
+    return trained_state.model_variables
+
+  ema_state: Any = getattr(trained_state, "ema_state", None)
+  if ema_state is None:
+    raise ValueError(
+        "Requested `use_ema=True`, but `trained_state.ema_state` is None."
+    )
+  if isinstance(ema_state, Mapping):
+    if "ema" not in ema_state:
+      raise ValueError(
+          "Requested `use_ema=True`, but `trained_state.ema_state` mapping is "
+          f"missing key `'ema'` (keys={tuple(ema_state.keys())})."
+      )
+    ema_params = ema_state["ema"]
+  elif hasattr(ema_state, "ema"):
+    ema_params = ema_state.ema
+  else:
+    raise ValueError(
+        "Requested `use_ema=True`, but `trained_state.ema_state` of type "
+        f"`{type(ema_state).__name__}` has no `.ema` attribute."
+    )
+  if ema_params is None:
+    raise ValueError(
+        "Requested `use_ema=True`, but `trained_state.ema_state` has "
+        "`ema=None`."
+    )
+  return flax.core.freeze(
+      dict(params=ema_params, **(trained_state.flax_mutables or {}))
+  )
 
 
 def move_time_to_channel(
@@ -336,8 +394,15 @@ def sampling_era5_to_era5_from_batch(
   return out
 
 
+def _as_tuple_or_scalar(val: Any) -> Any:
+  """Converts JSON list sequences to hashable tuples for Flax modules."""
+  if isinstance(val, list):
+    return tuple(val)
+  return val
+
+
 def build_model_from_config(
-    config: ml_collections.ConfigDict,
+    config: ml_collections.ConfigDict | Mapping[str, Any],
 ) -> reflow_models.ReFlowModel:
   """Builds the model from config file.
 
@@ -354,56 +419,85 @@ def build_model_from_config(
   """
 
   # Adding the conditional embedding for the FILM layer.
-  if config.get("conditional_embedding", default=False):
+  if config.get("conditional_embedding", False):
     print("Using conditional embedding")
     cond_embed_fn = unets.EmbConvMerge
   else:
     cond_embed_fn = None
 
-  if config.get("use_3d_model", default=False):
+  dtype = jnp.bfloat16 if config.get("bfloat16", False) else jnp.float32
+  # Do not forward `cond_embed_dim`: neither `utils.build_model_from_config` nor
+  # `projects/debiasing/rectified_flow/main_train_ens.py` forwards it during
+  # training, so checkpoints always use the module default (128) even when
+  # `config.json` records a different value.
+  ffn_type = config.get("ffn_type", "dense")
+  if ffn_type is None:
+    ffn_type = "dense"
+  num_channels = tuple(config["num_channels"])
+  downsample_ratio = tuple(config["downsample_ratio"])
+  resize_to_shape = config.get("resize_to_shape", None)
+  if resize_to_shape is not None:
+    resize_to_shape = tuple(resize_to_shape)
+
+  if config.get("use_3d_model", False):
     print("Using 3D U-ViT model")
     flow_model = reflow_models.RescaledUnet3d(
-        out_channels=config.out_channels,
-        num_channels=config.num_channels,
-        downsample_ratio=config.downsample_ratio,
-        num_blocks=config.num_blocks,
-        noise_embed_dim=config.noise_embed_dim,
-        padding=config.padding,
-        dropout_rate=config.dropout_rate,
-        use_spatial_attention=config.use_spatial_attention,
-        use_temporal_attention=config.use_temporal_attention,
-        resize_to_shape=config.resize_to_shape,
-        use_position_encoding=config.use_position_encoding,
-        # ffn_type=config.get("ffn_type", default="dense"),
-        num_heads=config.num_heads,
-        normalize_qk=config.normalize_qk,
+        out_channels=config["out_channels"],
+        num_channels=num_channels,
+        downsample_ratio=downsample_ratio,
+        num_blocks=config["num_blocks"],
+        noise_embed_dim=config["noise_embed_dim"],
+        padding=config["padding"],
+        dropout_rate=config["dropout_rate"],
+        use_spatial_attention=_as_tuple_or_scalar(
+            config["use_spatial_attention"]
+        ),
+        use_temporal_attention=_as_tuple_or_scalar(
+            config["use_temporal_attention"]
+        ),
+        resize_to_shape=resize_to_shape,
+        use_position_encoding=config["use_position_encoding"],
+        num_heads=config["num_heads"],
+        normalize_qk=config["normalize_qk"],
+        ffn_type=ffn_type,
+        dtype=dtype,
+        param_dtype=dtype,
     )
   else:
     print("Using 2D U-ViT model")
+    use_attention = config["use_attention"]
+    if not isinstance(use_attention, bool):
+      raise ValueError(
+          "2D `RescaledUnet` requires a boolean `use_attention`, got "
+          f"{use_attention!r} ({type(use_attention).__name__})."
+      )
     flow_model = reflow_models.RescaledUnet(
-        out_channels=config.out_channels,
-        num_channels=config.num_channels,
-        downsample_ratio=config.downsample_ratio,
-        num_blocks=config.num_blocks,
-        noise_embed_dim=config.noise_embed_dim,
-        padding=config.padding,
-        dropout_rate=config.dropout_rate,
-        use_attention=config.use_attention,
-        resize_to_shape=config.resize_to_shape,
-        use_position_encoding=config.use_position_encoding,
-        num_heads=config.num_heads,
+        out_channels=config["out_channels"],
+        num_channels=num_channels,
+        downsample_ratio=downsample_ratio,
+        num_blocks=config["num_blocks"],
+        noise_embed_dim=config["noise_embed_dim"],
+        padding=config["padding"],
+        dropout_rate=config["dropout_rate"],
+        use_attention=use_attention,
+        resize_to_shape=resize_to_shape,
+        use_position_encoding=config["use_position_encoding"],
+        num_heads=config["num_heads"],
         cond_embed_fn=cond_embed_fn,
-        normalize_qk=config.normalize_qk,
+        normalize_qk=config["normalize_qk"],
+        dtype=dtype,
+        param_dtype=dtype,
     )
 
   # Building the model. By default the input shape doesn't include the batch
   # dimension, wheres the input_shapes in the config file includes a dummy batch
   # dimension of size 1.
+  input_shape = tuple(config["input_shapes"][0][1:])
   model = reflow_models.ConditionalReFlowModel(
-      input_shape=tuple(config.input_shapes[0][1:]),
+      input_shape=input_shape,
       cond_shape={
-          "channel:mean": tuple(config.input_shapes[0][1:]),
-          "channel:std": tuple(config.input_shapes[0][1:]),
+          "channel:mean": input_shape,
+          "channel:std": input_shape,
       },
       flow_model=flow_model,
   )
