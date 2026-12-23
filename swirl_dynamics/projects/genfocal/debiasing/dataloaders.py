@@ -2348,6 +2348,45 @@ def build_dataloader_from_config(
   return dataloader
 
 
+def resolve_inference_defaults(
+    config: ml_collections.ConfigDict | Mapping[str, Any],
+    config_eval: ml_collections.ConfigDict | Mapping[str, Any],
+    lens2_variable_names: Sequence[str] | None = None,
+    era5_variables: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+  """Resolves variable names and dataset paths using module-level defaults."""
+  if lens2_variable_names is None:
+    lens2_variable_names = config.get(
+        "lens2_variable_names", _LENS2_VARIABLE_NAMES
+    )
+  if era5_variables is None:
+    era5_variables = config.get("era5_variables", _ERA5_VARIABLES)
+  if isinstance(era5_variables, ml_collections.ConfigDict):
+    era5_variables = era5_variables.to_dict()
+  return {
+      "lens2_variable_names": lens2_variable_names,
+      "era5_variables": era5_variables,
+      "input_dataset_path": config_eval.get(
+          "input_dataset_path", _LENS2_DATASET_PATH
+      ),
+      "input_climatology": config_eval.get(
+          "input_climatology", _LENS2_STATS_PATH
+      ),
+      "input_mean_stats_path": config_eval.get(
+          "input_mean_stats_path", _LENS2_MEAN_CLIMATOLOGY_PATH
+      ),
+      "input_std_stats_path": config_eval.get(
+          "input_std_stats_path", _LENS2_STD_CLIMATOLOGY_PATH
+      ),
+      "output_dataset_path": config_eval.get(
+          "output_dataset_path", _ERA5_DATASET_PATH
+      ),
+      "output_climatology": config_eval.get(
+          "output_climatology", _ERA5_STATS_PATH
+      ),
+  }
+
+
 def build_inference_dataloader(
     config: ml_collections.ConfigDict,
     config_eval: ml_collections.ConfigDict,
@@ -2385,17 +2424,17 @@ def build_inference_dataloader(
       date_range = config.date_range_eval
 
   # Variables names (if not provided) are extracted from the experiment config
-  # file. As they should match the ones used for the training.
-  if lens2_variable_names is None:
-    lens2_variable_names = config.get(
-        "lens2_variable_names", _LENS2_VARIABLE_NAMES
-    )
-
-  # In not provided, we use the default values in the config files.
-  if era5_variables is None:
-    era5_variables = config.get("era5_variables", _ERA5_VARIABLES)
-  if isinstance(era5_variables, ml_collections.ConfigDict):
-    era5_variables = era5_variables.to_dict()
+  # file, as they should match the ones used for training.
+  defaults = resolve_inference_defaults(
+      config=config,
+      config_eval=config_eval,
+      lens2_variable_names=lens2_variable_names,
+      era5_variables=era5_variables,
+  )
+  lens2_variable_names: tuple[str, ...] = tuple(
+      defaults["lens2_variable_names"]
+  )
+  era5_variables = defaults["era5_variables"]
 
   # The rest of the variables are extracted from the evaluation config file.
   if lens2_member_indexer is None:
@@ -2405,25 +2444,12 @@ def build_inference_dataloader(
     if isinstance(lens2_member_indexer, ml_collections.ConfigDict):
       lens2_member_indexer = lens2_member_indexer.to_dict()
 
-  # Extract the paths from the config file or use the default values.
-  input_dataset_path = config_eval.get(
-      "input_dataset_path", default=_LENS2_DATASET_PATH
-  )
-  input_climatology = config_eval.get(
-      "input_climatology", default=_LENS2_STATS_PATH
-  )
-  input_mean_stats_path = config_eval.get(
-      "input_mean_stats_path", default=_LENS2_MEAN_CLIMATOLOGY_PATH
-  )
-  input_std_stats_path = config_eval.get(
-      "input_std_stats_path", default=_LENS2_STD_CLIMATOLOGY_PATH
-  )
-  output_dataset_path = config_eval.get(
-      "output_dataset_path", default=_ERA5_DATASET_PATH
-  )
-  output_climatology = config_eval.get(
-      "output_climatology", default=_ERA5_STATS_PATH
-  )
+  input_dataset_path = defaults["input_dataset_path"]
+  input_climatology = defaults["input_climatology"]
+  input_mean_stats_path = defaults["input_mean_stats_path"]
+  input_std_stats_path = defaults["input_std_stats_path"]
+  output_dataset_path = defaults["output_dataset_path"]
+  output_climatology = defaults["output_climatology"]
 
   logging.info("input_dataset_path: %s", input_dataset_path)
   logging.info("input_climatology: %s", input_climatology)

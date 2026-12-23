@@ -40,32 +40,52 @@ To achieve exact temporal coherence across arbitrary horizons, this sampler:
      causal left-boundary velocity pinning (window `w` pins its left overlap
      to window `w - 1`'s recorded stage velocities, guaranteeing exact `C^0`
      boundary continuity as a one-way causal approximation to single-window
-     bidirectional MultiFlow).
+     bidirectional MultiFlow), with multi-host-safe HDF5 window checkpointing
+     and chunk-aligned incremental Zarr writes.
 """
 
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import hashlib
 import importlib
+import json
 import math
-from typing import Any, Literal
+import re
+from typing import Any, Literal, TypeVar
 
+from absl import logging
+import dask.array as da
+from etils import epath
 import flax.linen as nn
 import jax
 from jax.experimental import multihost_utils
 import jax.numpy as jnp
+import ml_collections
 import numpy as np
+from swirl_dynamics.data import hdf5_utils
+from swirl_dynamics.projects.genfocal.debiasing import dataloaders
+import xarray as xr
+import xarray_tensorstore as xrts
 
 Array = jax.Array
 P = jax.sharding.PartitionSpec
 BlendMode = Literal["uniform", "linear", "cosine"]
 SolverType = Literal["euler", "heun", "rk4"]
 FlowFn = Callable[[Array, Array, Mapping[str, Array], Any], Array]
+_T = TypeVar("_T")
 
 _SOLVER_STAGES: dict[SolverType, int] = {
     "euler": 1,
     "heun": 2,
     "rk4": 4,
 }
+
+# Slab size (days) for in-place climatology normalization / denormalization so
+# 140-year single-window runs do not allocate full-horizon fancy-index copies.
+_NORM_SLAB_DAYS = 256
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
+
+filesys = epath.backend.tf_backend
 
 
 def _make_segment_mesh(devices: Sequence[jax.Device]) -> jax.sharding.Mesh:
@@ -840,6 +860,94 @@ def _shard_series_to_mesh(
     return np.asarray(shard, dtype=dtype)
 
   return jax.make_array_from_callback(global_shape, sharding, _callback)
+
+
+def _merge_day_intervals(
+    intervals: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+  """Merges overlapping or adjacent half-open `[start, stop)` day intervals."""
+  non_empty = sorted((s, e) for s, e in intervals if e > s)
+  if not non_empty:
+    return []
+  merged: list[tuple[int, int]] = [non_empty[0]]
+  for start, stop in non_empty[1:]:
+    prev_start, prev_stop = merged[-1]
+    if start <= prev_stop:
+      merged[-1] = (prev_start, max(prev_stop, stop))
+    else:
+      merged.append((start, stop))
+  return merged
+
+
+def _shard_series_spans_to_mesh(
+    spans: Sequence[tuple[int, np.ndarray]],
+    trailing_shape: tuple[int, ...],
+    layout: SegmentLayout,
+    mesh: jax.sharding.Mesh,
+    dtype: Any,
+) -> Array:
+  """Shards pre-loaded `(day_offset, series_span)` pairs onto `mesh`.
+
+  Each `(day_offset, series_span)` covers window-relative days
+  `[day_offset, day_offset + series_span.shape[0])`. Passing an explicit `dtype`
+  to `jax.make_array_from_callback` allows hosts with zero addressable shards in
+  `mesh` to construct the array without reading any data.
+
+  Args:
+    spans: Sequence of `(day_offset, series_span)` pairs loaded by this host.
+    trailing_shape: Shape of each day's entry after the leading time axis.
+    layout: Target `SegmentLayout` defining segment starts and shard counts.
+    mesh: 1D `"segment"` `jax.sharding.Mesh` receiving the sharded array.
+    dtype: Output element dtype (canonicalized via
+      `jax.dtypes.canonicalize_dtype`).
+
+  Returns:
+    Sharded `jax.Array` of shape `(num_devices, segments_per_device,
+    segment_length, *trailing_shape)`.
+  """
+  starts = _segment_start_indices(layout)
+  k_local = layout.segments_per_device
+  seg_len = layout.segment_length
+  global_shape = (layout.num_devices, k_local, seg_len, *trailing_shape)
+  pspec = P("segment", *((None,) * (len(global_shape) - 1)))
+  sharding = jax.sharding.NamedSharding(mesh, pspec)
+  sorted_spans = sorted(spans, key=lambda item: item[0])
+  canonical_dtype = np.dtype(jax.dtypes.canonicalize_dtype(dtype))
+
+  def _callback(index: tuple[slice, ...] | None) -> np.ndarray:
+    if index is None:
+      raise ValueError("Expected non-None shard index tuple.")
+    dev_start = 0 if index[0].start is None else int(index[0].start)
+    dev_stop = (
+        layout.num_devices if index[0].stop is None else int(index[0].stop)
+    )
+    slot_starts = starts[dev_start * k_local : dev_stop * k_local]
+    shard = np.empty(
+        (dev_stop - dev_start, k_local, seg_len, *trailing_shape),
+        dtype=canonical_dtype,
+    )
+    flat_shard = shard.reshape((-1, seg_len, *trailing_shape))
+    for slot_pos, s_val in enumerate(slot_starts):
+      s_int = int(s_val)
+      e_int = s_int + seg_len
+      matched = False
+      for day_offset, span_arr in sorted_spans:
+        span_end = day_offset + span_arr.shape[0]
+        if day_offset <= s_int and e_int <= span_end:
+          rel_start = s_int - day_offset
+          flat_shard[slot_pos] = span_arr[rel_start : rel_start + seg_len]
+          matched = True
+          break
+      if not matched:
+        raise ValueError(
+            f"Shard segment days [{s_int}, {e_int}) fall outside loaded spans "
+            f"{[(o, o + a.shape[0]) for o, a in sorted_spans]}."
+        )
+    return shard
+
+  return jax.make_array_from_callback(
+      global_shape, sharding, _callback, dtype=canonical_dtype
+  )
 
 
 # ---------------------------------------------------------------------------
@@ -1706,3 +1814,1531 @@ def _explicit_rk_step(
     return _axpy(acc, rep_f32(dt / 6.0), k4)
 
   raise ValueError(f"Unsupported `solver_type`: {solver_type!r}.")
+
+
+# ---------------------------------------------------------------------------
+# Section 3: Climate Data Loader & End-to-End Trajectory Sampler
+# ---------------------------------------------------------------------------
+# TODO: Split DebiasingInputLoader and its helpers into a sibling
+# module (or dataloaders.py) to separate I/O from the ODE solver.
+
+
+def compute_dayofyear(dates: np.ndarray) -> np.ndarray:
+  """Computes 1-based day-of-year (`1..366`) for `datetime64` or `cftime`."""
+  dates_arr = np.asarray(dates)
+  if np.issubdtype(dates_arr.dtype, np.datetime64):
+    if np.any(np.isnat(dates_arr)):
+      raise ValueError("`dates` contains `NaT` timestamps.")
+    days = dates_arr.astype("datetime64[D]")
+    years = days.astype("datetime64[Y]").astype("datetime64[D]")
+    doy = ((days - years) // np.timedelta64(1, "D")).astype(np.int32) + 1
+  else:
+    doy = np.asarray([int(d.dayofyr) for d in dates_arr], dtype=np.int32)
+  if np.any((doy < 1) | (doy > 366)):
+    raise ValueError(
+        f"Computed day-of-year outside [1, 366]: min={doy.min()},"
+        f" max={doy.max()}"
+    )
+  return doy
+
+
+def _select_and_stack_variables(
+    ds: xr.Dataset,
+    var_indexers: Sequence[tuple[str, Mapping[str, Any] | None]],
+    lead_dim: str,
+    suffix: str = "",
+) -> np.ndarray:
+  """Selects, transposes, asynchronously reads, and channel-stacks variables."""
+  reads = []
+  for var_name, indexers in var_indexers:
+    da_var = ds[f"{var_name}{suffix}"]
+    if indexers:
+      # Normalize tuples (e.g. from ConfigDict.to_dict()) to lists so xarray
+      # selects multi-level coordinates reliably instead of MultiIndex lookup.
+      norm_indexers = {
+          k: list(v) if isinstance(v, tuple) else v for k, v in indexers.items()
+      }
+      da_var = da_var.sel(norm_indexers)
+    da_var = da_var.transpose(lead_dim, "longitude", "latitude", ...)
+    reads.append(xrts.read(da_var))
+
+  arrays = []
+  for r in reads:
+    arr = np.asarray(r.data, dtype=np.float32)
+    if arr.ndim == 3:
+      arr = arr[..., None]
+    if arr.ndim != 4:
+      raise ValueError(
+          "Expected 3D or 4D variable array after selection, got shape "
+          f"{arr.shape}."
+      )
+    arrays.append(arr)
+  return np.concatenate(arrays, axis=-1)
+
+
+def _date_slice_for_dataset(
+    ds: xr.Dataset, date_range: tuple[str, str]
+) -> slice:
+  """Returns an xarray-compatible `time` slice matching `dataloaders.py`."""
+  time_dtype = ds["time"].dtype
+  if np.issubdtype(time_dtype, np.datetime64):
+    start_dt = np.datetime64(date_range[0], "D")
+    end_dt = np.datetime64(date_range[1], "D")
+    return slice(start_dt, end_dt)
+
+  time_index = ds.indexes.get("time")
+  date_type = getattr(time_index, "date_type", None)
+
+  def _normalize_bound(bound: str) -> Any:
+    text = str(bound).strip()
+    match = _ISO_DATE_PREFIX_RE.match(text)
+    if match is None:
+      return text
+    year = int(match.group(1))
+    month = int(match.group(2) or 1)
+    day = int(match.group(3) or 1)
+    if date_type is not None:
+      # Non-str cftime labels bypass `CFTimeIndex._parsed_string_to_bounds`,
+      # matching `np.datetime64(..., "D")` midnight endpoint semantics.
+      return date_type(year, month, day)
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+  return slice(_normalize_bound(date_range[0]), _normalize_bound(date_range[1]))
+
+
+class DebiasingInputLoader:
+  """Lazy climate data and 366-day climatology loader for parallel debiasing.
+
+  Loads daily climatology tables `(N_doy, lon, lat, C)` once into compact host
+  arrays (~2.55 GB / ~2.38 GiB total across the 6 `float32` tables for
+  240x121x10, independent of rollout length) and streams daily physical
+  trajectories on demand per super-window.
+
+  In forward mode (`reverse_flow=False`, `load_target=False`), `output_dataset`
+  (ERA5) is never opened, enabling bias correction of future climate periods
+  (e.g. 2025-2100) where ERA5 does not exist. Conversely, in reverse mode
+  (`reverse_flow=True`, `load_target=False`), `input_dataset_path` is still
+  opened and intersected whenever non-`None` (matching legacy `regime="eval"`);
+  pass `input_dataset_path=None` for ERA5-only reverse runs.
+  """
+
+  def __init__(
+      self,
+      date_range: tuple[str, str],
+      input_variable_names: Sequence[str],
+      input_member_indexer: Mapping[str, Any] | str,
+      input_climatology: epath.PathLike,
+      input_mean_stats_path: epath.PathLike,
+      input_std_stats_path: epath.PathLike,
+      output_climatology: epath.PathLike,
+      output_variables: Mapping[str, Mapping[str, Any] | None],
+      input_dataset_path: epath.PathLike | None = None,
+      output_dataset_path: epath.PathLike | None = None,
+      reverse_flow: bool = False,
+      load_target: bool = False,
+      max_lookahead_days: int = 0,
+  ):
+    """Initializes the loader and precomputes climatology lookup tables."""
+    if isinstance(input_member_indexer, str):
+      member_indexer: dict[str, Any] = {"member": input_member_indexer}
+    else:
+      member_indexer = dict(input_member_indexer)
+    if "member" not in member_indexer:
+      raise ValueError(
+          "`input_member_indexer` must contain key `'member'`, got "
+          f"{member_indexer!r}."
+      )
+
+    self.date_range = date_range
+    self.input_variable_names = tuple(input_variable_names)
+    self.member_indexer = member_indexer
+    self.member_name = str(member_indexer["member"])
+    self.output_variables = dict(output_variables)
+    self.reverse_flow = reverse_flow
+    self.load_target = load_target
+    self._input_dataset_path = (
+        str(input_dataset_path).rstrip("/")
+        if input_dataset_path is not None
+        else None
+    )
+    self._output_dataset_path = (
+        str(output_dataset_path).rstrip("/")
+        if output_dataset_path is not None
+        else None
+    )
+    self._input_climatology = str(input_climatology).rstrip("/")
+    self._input_mean_stats_path = str(input_mean_stats_path).rstrip("/")
+    self._input_std_stats_path = str(input_std_stats_path).rstrip("/")
+    self._output_climatology = str(output_climatology).rstrip("/")
+
+    if not reverse_flow and input_dataset_path is None:
+      raise ValueError(
+          "`input_dataset_path` is required when `reverse_flow=False`."
+      )
+    if (reverse_flow or load_target) and output_dataset_path is None:
+      raise ValueError(
+          "`output_dataset_path` is required when `reverse_flow=True` or "
+          "`load_target=True`."
+      )
+
+    if max_lookahead_days < 0:
+      raise ValueError(
+          f"`max_lookahead_days` must be >= 0, got {max_lookahead_days}."
+      )
+
+    self._input_ds: xr.Dataset | None = (
+        xrts.open_zarr(str(input_dataset_path))
+        if input_dataset_path is not None
+        else None
+    )
+    self._output_ds: xr.Dataset | None = (
+        xrts.open_zarr(str(output_dataset_path))
+        if (output_dataset_path is not None and (reverse_flow or load_target))
+        else None
+    )
+
+    # Resolve target dates using actual dataset coordinates (no-leap safe).
+    source_ds = self._output_ds if reverse_flow else self._input_ds
+    if source_ds is None:
+      raise RuntimeError("Source dataset was not initialized.")
+    all_source_times = np.asarray(xrts.read(source_ds["time"]).data)
+    selected_source_times = np.asarray(
+        xrts.read(
+            source_ds.sel(time=_date_slice_for_dataset(source_ds, date_range))[
+                "time"
+            ]
+        ).data
+    )
+
+    if (reverse_flow or load_target) and (
+        self._input_ds is not None and self._output_ds is not None
+    ):
+      other_ds = self._input_ds if reverse_flow else self._output_ds
+      other_times = np.asarray(
+          xrts.read(
+              other_ds.sel(time=_date_slice_for_dataset(other_ds, date_range))[
+                  "time"
+              ]
+          ).data
+      )
+      try:
+        selected_times = np.intersect1d(selected_source_times, other_times)
+      except TypeError as exc:
+        raise ValueError(
+            "Cannot intersect incompatible `time` calendars/dtypes between "
+            f"input and output datasets (source={selected_source_times.dtype}, "
+            f"other={other_times.dtype})."
+        ) from exc
+    else:
+      selected_times = selected_source_times
+
+    if selected_times.size == 0:
+      raise ValueError(
+          f"No overlapping timestamps found in date_range={date_range!r}."
+      )
+
+    self.time_coords = selected_times
+    self.lon_coords = np.asarray(xrts.read(source_ds["longitude"]).data)
+    self.lat_coords = np.asarray(xrts.read(source_ds["latitude"]).data)
+
+    # Load daily climatologies and intersect common `dayofyear` coordinates so
+    # 365-day (no-leap) and 366-day (Gregorian) climatologies interoperate.
+    input_clim_ds = xrts.open_zarr(str(input_climatology))
+    output_clim_ds = xrts.open_zarr(str(output_climatology))
+    input_doy = np.asarray(
+        xrts.read(input_clim_ds["dayofyear"]).data, dtype=np.int32
+    )
+    output_doy = np.asarray(
+        xrts.read(output_clim_ds["dayofyear"]).data, dtype=np.int32
+    )
+    self._doy_coord = np.intersect1d(input_doy, output_doy).astype(np.int32)
+    if self._doy_coord.size == 0:
+      raise ValueError(
+          "Input and output climatologies share no common `dayofyear` values."
+      )
+    input_clim_ds = input_clim_ds.sel(dayofyear=self._doy_coord)
+    output_clim_ds = output_clim_ds.sel(dayofyear=self._doy_coord)
+
+    # Optional real lookahead days beyond `date_range[1]` to avoid edge padding,
+    # keeping only contiguous tail days whose `dayofyear` exists in climatology.
+    if max_lookahead_days > 0:
+      tail_times = np.sort(
+          all_source_times[all_source_times > selected_times[-1]]
+      )[:max_lookahead_days]
+      if tail_times.size > 0:
+        tail_doys = compute_dayofyear(tail_times)
+        valid_tail = np.isin(tail_doys, self._doy_coord)
+        if not np.all(valid_tail):
+          first_invalid = int(np.argmax(~valid_tail))
+          tail_times = tail_times[:first_invalid]
+      extended_times = np.concatenate([selected_times, tail_times], axis=0)
+    else:
+      extended_times = selected_times
+    self._extended_times = extended_times
+
+    input_var_specs = [(v, member_indexer) for v in self.input_variable_names]
+    output_var_specs = list(self.output_variables.items())
+
+    self.input_clim_mean = _select_and_stack_variables(
+        input_clim_ds, input_var_specs, lead_dim="dayofyear", suffix=""
+    )
+    self.input_clim_std = _select_and_stack_variables(
+        input_clim_ds, input_var_specs, lead_dim="dayofyear", suffix="_std"
+    )
+    self.output_clim_mean = _select_and_stack_variables(
+        output_clim_ds, output_var_specs, lead_dim="dayofyear", suffix=""
+    )
+    self.output_clim_std = _select_and_stack_variables(
+        output_clim_ds, output_var_specs, lead_dim="dayofyear", suffix="_std"
+    )
+
+    if self.input_clim_mean.shape != self.output_clim_mean.shape:
+      raise ValueError(
+          f"Input climatology shape {self.input_clim_mean.shape} does not "
+          f"match output climatology shape {self.output_clim_mean.shape}."
+      )
+
+    # Conditioning fields match `dataloaders.py`: standardized LENS2 clim stats.
+    clim_mean_of_mean = dataloaders.read_stats_simple(
+        input_mean_stats_path, self.input_variable_names, "mean"
+    )
+    clim_std_of_mean = dataloaders.read_stats_simple(
+        input_std_stats_path, self.input_variable_names, "mean"
+    )
+    clim_mean_of_std = dataloaders.read_stats_simple(
+        input_mean_stats_path, self.input_variable_names, "std"
+    )
+    clim_std_of_std = dataloaders.read_stats_simple(
+        input_std_stats_path, self.input_variable_names, "std"
+    )
+
+    mean_of_mean = np.concatenate(
+        [
+            np.asarray(clim_mean_of_mean[v], dtype=np.float32)
+            for v in self.input_variable_names
+        ],
+        axis=-1,
+    )
+    std_of_mean = np.concatenate(
+        [
+            np.asarray(clim_std_of_mean[v], dtype=np.float32)
+            for v in self.input_variable_names
+        ],
+        axis=-1,
+    )
+    mean_of_std = np.concatenate(
+        [
+            np.asarray(clim_mean_of_std[v], dtype=np.float32)
+            for v in self.input_variable_names
+        ],
+        axis=-1,
+    )
+    std_of_std = np.concatenate(
+        [
+            np.asarray(clim_std_of_std[v], dtype=np.float32)
+            for v in self.input_variable_names
+        ],
+        axis=-1,
+    )
+
+    expected_stats_shape = self.input_clim_mean.shape[1:]
+    for name, arr in (
+        ("mean_of_mean", mean_of_mean),
+        ("std_of_mean", std_of_mean),
+        ("mean_of_std", mean_of_std),
+        ("std_of_std", std_of_std),
+    ):
+      if arr.shape != expected_stats_shape:
+        raise ValueError(
+            f"Climatology normalization stats `{name}` shape {arr.shape} does "
+            f"not match `(lon, lat, C) = {expected_stats_shape}`."
+        )
+
+    self.cond_mean_table = (
+        (self.input_clim_mean - mean_of_mean[None]) / std_of_mean[None]
+    ).astype(np.float32)
+    self.cond_std_table = (
+        (self.input_clim_std - mean_of_std[None]) / std_of_std[None]
+    ).astype(np.float32)
+
+    if self.reverse_flow:
+      self.source_clim_mean = self.output_clim_mean
+      self.source_clim_std = self.output_clim_std
+      self.target_clim_mean = self.input_clim_mean
+      self.target_clim_std = self.input_clim_std
+    else:
+      self.source_clim_mean = self.input_clim_mean
+      self.source_clim_std = self.input_clim_std
+      self.target_clim_mean = self.output_clim_mean
+      self.target_clim_std = self.output_clim_std
+
+    self._selected_doy_indices = self._dates_to_doy_indices(self.time_coords)
+    self._extended_doy_indices = self._dates_to_doy_indices(
+        self._extended_times
+    )
+
+  @classmethod
+  def from_configs(
+      cls,
+      config: ml_collections.ConfigDict | Mapping[str, Any],
+      config_eval: ml_collections.ConfigDict | Mapping[str, Any],
+      lens2_member_indexer: (
+          Sequence[Mapping[str, Any]] | Mapping[str, Any] | str
+      ),
+      lens2_variable_names: Sequence[str] | None = None,
+      era5_variables: Mapping[str, Any] | None = None,
+      date_range: tuple[str, str] | None = None,
+      reverse_flow: bool = False,
+      load_target: bool = False,
+      max_lookahead_days: int = 0,
+  ) -> "DebiasingInputLoader":
+    """Builds a `DebiasingInputLoader` from model and evaluation ConfigDicts.
+
+    When `date_range` is `None`, checks `config.date_range_eval`, then legacy
+    `config.data_range_eval`, then `config_eval.date_range` in order. (Unlike
+    `dataloaders.build_inference_dataloader`, which reads only
+    `config.date_range_eval` for `eval`/`test` when `date_range` is `None`, this
+    also accepts the legacy `data_range_eval` and `config_eval.date_range`
+    fallbacks.)
+    """
+    if date_range is None:
+      fallback_range = (
+          config.get("date_range_eval")
+          or config.get("data_range_eval")
+          or config_eval.get("date_range")
+      )
+      if fallback_range is None:
+        raise ValueError(
+            "`date_range` was not provided and neither `date_range_eval`, "
+            "`data_range_eval`, nor `config_eval.date_range` was found."
+        )
+      if (
+          isinstance(fallback_range, (str, bytes))
+          or not isinstance(fallback_range, Sequence)
+          or len(fallback_range) != 2
+      ):
+        raise ValueError(
+            "`date_range` must be a 2-element sequence of date strings, got "
+            f"{fallback_range!r}."
+        )
+      resolved_date_range = (str(fallback_range[0]), str(fallback_range[1]))
+    else:
+      if (
+          isinstance(date_range, (str, bytes))
+          or not isinstance(date_range, Sequence)
+          or len(date_range) != 2
+      ):
+        raise ValueError(
+            "`date_range` must be a 2-element sequence of date strings, got "
+            f"{date_range!r}."
+        )
+      resolved_date_range = (str(date_range[0]), str(date_range[1]))
+
+    defaults = dataloaders.resolve_inference_defaults(
+        config=config,
+        config_eval=config_eval,
+        lens2_variable_names=lens2_variable_names,
+        era5_variables=era5_variables,
+    )
+
+    if isinstance(lens2_member_indexer, Sequence) and not isinstance(
+        lens2_member_indexer, str
+    ):
+      if len(lens2_member_indexer) != 1:
+        raise ValueError(
+            "Expected a single member indexer in `lens2_member_indexer`, got "
+            f"{len(lens2_member_indexer)}."
+        )
+      member_idx = lens2_member_indexer[0]
+    else:
+      member_idx = lens2_member_indexer
+
+    return cls(
+        date_range=resolved_date_range,
+        input_dataset_path=defaults["input_dataset_path"],
+        input_variable_names=tuple(defaults["lens2_variable_names"]),
+        input_member_indexer=member_idx,
+        input_climatology=defaults["input_climatology"],
+        input_mean_stats_path=defaults["input_mean_stats_path"],
+        input_std_stats_path=defaults["input_std_stats_path"],
+        output_dataset_path=defaults["output_dataset_path"],
+        output_climatology=defaults["output_climatology"],
+        output_variables=defaults["era5_variables"],
+        reverse_flow=reverse_flow,
+        load_target=load_target,
+        max_lookahead_days=max_lookahead_days,
+    )
+
+  @property
+  def num_days(self) -> int:
+    return int(self.time_coords.shape[0])
+
+  @property
+  def lookahead_days(self) -> int:
+    """Number of real lookahead days available past `time_coords[-1]`."""
+    return int(self._extended_times.shape[0]) - self.num_days
+
+  @property
+  def spatial_shape(self) -> tuple[int, int]:
+    return (
+        int(self.input_clim_mean.shape[1]),
+        int(self.input_clim_mean.shape[2]),
+    )
+
+  @property
+  def num_channels(self) -> int:
+    return int(self.input_clim_mean.shape[3])
+
+  def source_fingerprint_payload(self) -> dict[str, Any]:
+    """Returns a JSON-serializable identity payload for loaded inputs."""
+    time_digest = hashlib.sha256(
+        "\n".join(str(t) for t in self.time_coords).encode("utf-8")
+    ).hexdigest()
+    lookahead_times = [str(t) for t in self._extended_times[self.num_days :]]
+    return {
+        "time_coords_sha256": time_digest,
+        "time_len": int(self.time_coords.shape[0]),
+        "time_dtype": str(self.time_coords.dtype),
+        "time_calendar": getattr(self.time_coords[0], "calendar", None),
+        "lookahead_times": lookahead_times,
+        "input_dataset_path": self._input_dataset_path,
+        # In forward mode (`reverse_flow=False`), `output_dataset_path` is only
+        # used for `time_coords` intersection (already hashed above) when
+        # `load_target=True`, and is never opened when `load_target=False`.
+        "output_dataset_path": (
+            self._output_dataset_path if self.reverse_flow else None
+        ),
+        "input_climatology": self._input_climatology,
+        "input_mean_stats_path": self._input_mean_stats_path,
+        "input_std_stats_path": self._input_std_stats_path,
+        "output_climatology": self._output_climatology,
+        "member_name": self.member_name,
+        "member_indexer": _canonicalize_json_value(self.member_indexer),
+        "input_variable_names": list(self.input_variable_names),
+        # Preserve dict insertion order because `_select_and_stack_variables`
+        # stacks channels in that order.
+        "output_variables": [
+            [str(k), _canonicalize_json_value(v)]
+            for k, v in self.output_variables.items()
+        ],
+    }
+
+  def _dates_to_doy_indices(self, dates: np.ndarray) -> np.ndarray:
+    doy = compute_dayofyear(dates)
+    idx = np.searchsorted(self._doy_coord, doy)
+    valid = (idx < self._doy_coord.shape[0]) & (
+        self._doy_coord[np.minimum(idx, self._doy_coord.shape[0] - 1)] == doy
+    )
+    if not np.all(valid):
+      missing = np.unique(doy[~valid])
+      raise KeyError(
+          f"Climatology dataset is missing dayofyear values: {missing.tolist()}"
+      )
+    return idx.astype(np.int32)
+
+  def _read_source_slice(self, times: np.ndarray) -> np.ndarray:
+    """Reads and channel-stacks physical source fields for `times`."""
+    if self.reverse_flow:
+      if self._output_ds is None:
+        raise RuntimeError("`output_dataset` is not loaded for reverse flow.")
+      sub_ds = self._output_ds.sel(time=times)
+      return _select_and_stack_variables(
+          sub_ds, list(self.output_variables.items()), lead_dim="time"
+      )
+    if self._input_ds is None:
+      raise RuntimeError("`input_dataset` is not loaded for forward flow.")
+    sub_ds = self._input_ds.sel(time=times)
+    var_specs = [(v, self.member_indexer) for v in self.input_variable_names]
+    return _select_and_stack_variables(sub_ds, var_specs, lead_dim="time")
+
+  def load_normalized_window(
+      self, start_day: int, padded_days: int
+  ) -> tuple[np.ndarray, np.ndarray]:
+    """Loads and climatology-normalizes a window slice `(padded_days, H, W, C)`.
+
+    Uses real lookahead days past `date_range[1]` whenever present in the source
+    Zarr and edge-pads only if the window extends past the end of the dataset.
+    Reads and normalizes in `_NORM_SLAB_DAYS`-day slabs directly into the output
+    buffer to avoid materializing full-horizon fancy-indexed climatology copies.
+
+    Args:
+      start_day: Starting index in `self.time_coords`.
+      padded_days: Required padded timeline length for the window layout.
+
+    Returns:
+      Tuple `(x_norm, doy_indices)` of shapes `(padded_days, H, W, C)`
+      (`float32`) and `(padded_days,)` (`int32`).
+    """
+    if start_day < 0 or start_day >= self.num_days:
+      raise ValueError(
+          f"`start_day` ({start_day}) out of bounds for `num_days` "
+          f"({self.num_days})."
+      )
+    if padded_days < 1:
+      raise ValueError(f"`padded_days` must be >= 1, got {padded_days}.")
+    avail_end = min(start_day + padded_days, self._extended_times.shape[0])
+    times_slice = self._extended_times[start_day:avail_end]
+    doy_slice = self._extended_doy_indices[start_day:avail_end]
+    avail_days = int(times_slice.shape[0])
+
+    h, w = self.spatial_shape
+    c = self.num_channels
+    x_norm = np.empty((padded_days, h, w, c), dtype=np.float32)
+    for s in range(0, avail_days, _NORM_SLAB_DAYS):
+      e = min(s + _NORM_SLAB_DAYS, avail_days)
+      phys = self._read_source_slice(times_slice[s:e])
+      doy_s = doy_slice[s:e]
+      np.subtract(phys, self.source_clim_mean[doy_s], out=x_norm[s:e])
+      np.divide(x_norm[s:e], self.source_clim_std[doy_s], out=x_norm[s:e])
+
+    if avail_days < padded_days:
+      x_norm[avail_days:] = x_norm[avail_days - 1]
+      doy_out = np.empty((padded_days,), dtype=np.int32)
+      doy_out[:avail_days] = doy_slice
+      doy_out[avail_days:] = doy_slice[-1]
+      doy_slice = doy_out
+    return x_norm, doy_slice
+
+  def denormalize_window(
+      self,
+      x_norm: np.ndarray,
+      start_day: int,
+      *,
+      in_place: bool = False,
+  ) -> np.ndarray:
+    """Converts normalized window `(window_days, H, W, C)` to physical units.
+
+    Applies climatology denormalization in `_NORM_SLAB_DAYS`-day slabs to avoid
+    allocating full-horizon fancy-indexed climatology temporaries.
+
+    Args:
+      x_norm: Normalized array of shape `(window_days, H, W, C)`.
+      start_day: Starting index in `self.time_coords`.
+      in_place: If True and `x_norm` is a writeable `float32` array, overwrites
+        `x_norm` in place to avoid allocating a second full-window buffer.
+
+    Returns:
+      Physical-unit `float32` array of shape `(window_days, H, W, C)`.
+    """
+    window_days = x_norm.shape[0]
+    if start_day < 0 or start_day + window_days > self.num_days:
+      raise ValueError(
+          f"Window [{start_day}, {start_day + window_days}) exceeds timeline "
+          f"length `num_days` ({self.num_days})."
+      )
+    doy_idx = self._selected_doy_indices[start_day : start_day + window_days]
+    if in_place and x_norm.dtype == np.float32 and x_norm.flags.writeable:
+      out = x_norm
+    else:
+      out = np.empty(x_norm.shape, dtype=np.float32)
+    for s in range(0, window_days, _NORM_SLAB_DAYS):
+      e = min(s + _NORM_SLAB_DAYS, window_days)
+      doy_s = doy_idx[s:e]
+      np.multiply(x_norm[s:e], self.target_clim_std[doy_s], out=out[s:e])
+      np.add(out[s:e], self.target_clim_mean[doy_s], out=out[s:e])
+    return out
+
+  def load_input_and_target_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+    """Loads paired physical `(input_array, target_array)` for validation."""
+    if self._input_ds is None or self._output_ds is None:
+      raise ValueError(
+          "Both `input_dataset_path` and `output_dataset_path` (with "
+          "`load_target=True`) are required to load input and target arrays."
+      )
+    input_sub = self._input_ds.sel(time=self.time_coords)
+    output_sub = self._output_ds.sel(time=self.time_coords)
+    in_specs = [(v, self.member_indexer) for v in self.input_variable_names]
+    out_specs = list(self.output_variables.items())
+    input_arr = _select_and_stack_variables(
+        input_sub, in_specs, lead_dim="time"
+    )
+    target_arr = _select_and_stack_variables(
+        output_sub, out_specs, lead_dim="time"
+    )
+    return input_arr, target_arr
+
+
+def _canonicalize_json_value(value: Any) -> Any:
+  """Converts nested indexer values into deterministic JSON-safe objects."""
+  if value is None or isinstance(value, (bool, int, float, str)):
+    return value
+  if isinstance(value, np.generic):
+    return _canonicalize_json_value(value.item())
+  if isinstance(value, np.ndarray):
+    return _canonicalize_json_value(value.tolist())
+  if isinstance(value, Mapping):
+    return {
+        str(k): _canonicalize_json_value(v)
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+    }
+  if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+    return [_canonicalize_json_value(v) for v in value]
+  if isinstance(value, slice):
+    return {
+        "__slice__": [
+            _canonicalize_json_value(value.start),
+            _canonicalize_json_value(value.stop),
+            _canonicalize_json_value(value.step),
+        ]
+    }
+  return str(value)
+
+
+_SUPPORTED_COND_DTYPES = frozenset((
+    np.dtype(np.float16),
+    jnp.dtype(jnp.bfloat16),
+    np.dtype(np.float32),
+    np.dtype(np.float64),
+))
+
+
+def _resolve_cond_dtype(cond_dtype: Any) -> np.dtype[Any]:
+  """Validates and canonicalizes `cond_dtype` without touching devices."""
+  if cond_dtype is None:
+    return np.dtype(np.float32)
+  if isinstance(cond_dtype, bool):
+    raise ValueError(f"Invalid `cond_dtype`: {cond_dtype!r}.")
+  try:
+    dt = jnp.dtype(cond_dtype)
+  except (TypeError, ValueError) as exc:
+    raise ValueError(f"Invalid `cond_dtype`: {cond_dtype!r}.") from exc
+  if (
+      not isinstance(dt, np.dtype)
+      or not dt.isnative
+      or dt not in _SUPPORTED_COND_DTYPES
+  ):
+    raise ValueError(
+        f"Unsupported `cond_dtype`: {cond_dtype!r} (resolved to {dt!r}). "
+        "Expected `None` or a native-endian standard floating-point dtype "
+        "(`float16`, `bfloat16`, `float32`, or `float64`)."
+    )
+  return np.dtype(jax.dtypes.canonicalize_dtype(dt))
+
+
+def _broadcast_bool(flag: bool) -> bool:
+  """Broadcasts process 0's boolean flag across all JAX hosts."""
+  if jax.process_count() == 1:
+    return bool(flag)
+  val = np.asarray(bool(flag) if jax.process_index() == 0 else False)
+  return bool(multihost_utils.broadcast_one_to_all(val))
+
+
+def run_rank0_checked(fn: Callable[[], _T], tag: str) -> _T | None:
+  """Runs `fn` on process 0 and broadcasts success so non-0 hosts never hang."""
+  if jax.process_count() == 1:
+    return fn() if jax.process_index() == 0 else None
+  result: _T | None = None
+  exc: BaseException | None = None
+  ok = True
+  if jax.process_index() == 0:
+    try:
+      result = fn()
+    except Exception as err:  # pylint: disable=broad-exception-caught
+      ok = False
+      exc = err
+  if not _broadcast_bool(ok):
+    if exc is not None:
+      raise exc
+    raise RuntimeError(
+        f"Process 0 failed during multi-host rank-0 operation '{tag}'."
+    )
+  return result
+
+
+def _atomic_save_hdf5(path: epath.Path, data: Mapping[str, Any]) -> None:
+  """Atomically saves an HDF5 dict via a `.tmp` sibling and rename."""
+  tmp_path = epath.Path(f"{path}.tmp")
+  hdf5_utils.save_array_dict(tmp_path, data)
+  filesys.replace(tmp_path, path)
+
+
+def _zarr_in_progress_marker(store_path: epath.PathLike) -> epath.Path:
+  """Returns the sibling `.in_progress` marker path for a Zarr store."""
+  return epath.Path(f"{str(store_path).rstrip('/')}.in_progress")
+
+
+def is_zarr_complete(store_path: epath.PathLike) -> bool:
+  """Returns True if `store_path` exists and is not mid-write."""
+  return filesys.exists(store_path) and not filesys.exists(
+      _zarr_in_progress_marker(store_path)
+  )
+
+
+@dataclasses.dataclass
+class DebiasingTrajectorySamplerParallel:
+  """Parallel time-coherent MultiFlow sampler for long-horizon debiasing.
+
+  Attributes:
+    input_loader: `DebiasingInputLoader` providing daily trajectories and
+      climatology tables.
+    flow_model: Flax module (`RescaledUnet3d` or `RescaledUnet`) predicting the
+      Rectified Flow velocity field.
+    model_variables: Frozen Flax variable dict (`{"params": ...}`).
+    segment_length: Fixed temporal length `L` of the trained model.
+    overlap_days: Number of overlapping days `O` (`0 <= O <= L // 2`).
+    num_sampling_steps: Number of ODE steps when `tspan` is not specified.
+    tspan: Optional explicit 1D time grid (defaults to `linspace(0.0, 1.0,
+      num_sampling_steps + 1)`). Unlike legacy
+      `inference_utils.sampling_from_batch` (which used `jnp.arange(0.0, 1.0,
+      1.0 / N)` stopping at `1 - 1/N`), this integrates the complete unit
+      interval `[0.0, 1.0]`; pass an explicit `tspan` to reproduce legacy
+      endpoint behavior.
+    solver_type: Explicit ODE integrator (`"euler"`, `"heun"`, `"rk4"`).
+    blend_mode: Overlap blending profile (`"uniform"`, `"linear"`, `"cosine"`).
+    time_to_channel: Whether the backbone expects time stacked into channels.
+    reverse_flow: If True, integrates ERA5 -> LENS2 via `-v(x, 1 - s)`.
+    micro_batch_size: Local micro-batch size per device inside `jax.lax.scan`.
+    max_segments_per_device: Optional super-window cap `K_max` per device. When
+      `None`, runs a single exact global bidirectional MultiFlow solve. When
+      set, partitions into overlapping super-windows coupled by causal
+      left-boundary velocity pinning (guaranteeing exact `C^0` boundary
+      continuity while truncating backward-in-time coupling across super-window
+      seams).
+    gather_slab_size: Local segments gathered per `process_allgather` slab.
+    cond_dtype: Optional dtype for replicated climatology conditioning tables
+      (defaults to `jnp.float32`; `None` also resolves to `jnp.float32`). Must
+      be `None` or a native-endian standard floating-point dtype (`float16`,
+      `bfloat16`, `float32`, or `float64`, canonicalized via
+      `jax.dtypes.canonicalize_dtype`). Setting `jnp.bfloat16` halves
+      conditioning table HBM (~0.4 GB vs ~0.8 GB) and slightly quantizes
+      conditioning inputs (including on `float32` checkpoints whose conditioning
+      resize/norm layers inherit the input conditioning dtype).
+    check_overlap_atol: Tolerance for overlap consistency verification (used as
+      `atol` for intra-window segment overlaps and as both `atol` and `rtol` for
+      denormalized super-window boundaries; must be finite and `>= 0`, or `None`
+      to disable).
+    devices: Optional explicit device list (defaults to `jax.devices()`).
+    model_identity: Optional opaque string identifying the model checkpoint
+      (e.g., normalized `model_dir`, checkpoint step, and `use_ema`) included in
+      `checkpoint_fingerprint` so callers can prevent resuming window
+      checkpoints across different weights.
+  """
+
+  input_loader: DebiasingInputLoader
+  flow_model: nn.Module
+  model_variables: Mapping[str, Any]
+  segment_length: int
+  overlap_days: int = 2
+  num_sampling_steps: int = 100
+  tspan: Array | None = None
+  solver_type: SolverType = "rk4"
+  blend_mode: BlendMode = "uniform"
+  time_to_channel: bool = False
+  reverse_flow: bool = False
+  micro_batch_size: int = 1
+  max_segments_per_device: int | None = None
+  gather_slab_size: int = 8
+  cond_dtype: Any = jnp.float32
+  check_overlap_atol: float | None = 1e-4
+  devices: Sequence[jax.Device] | None = None
+  model_identity: str | None = None
+
+  def _validate_runtime_settings(self) -> np.dtype[Any]:
+    """Validates mutable runtime settings and returns canonical `cond_dtype`."""
+    if (
+        isinstance(self.gather_slab_size, bool)
+        or not isinstance(self.gather_slab_size, int)
+        or self.gather_slab_size < 1
+    ):
+      raise ValueError(
+          "`gather_slab_size` must be an integer >= 1, got "
+          f"{self.gather_slab_size!r}."
+      )
+    resolved_cond_dtype = _resolve_cond_dtype(self.cond_dtype)
+    if self.check_overlap_atol is not None:
+      if (
+          isinstance(self.check_overlap_atol, bool)
+          or not isinstance(self.check_overlap_atol, (int, float, np.number))
+          or not math.isfinite(float(self.check_overlap_atol))
+          or float(self.check_overlap_atol) < 0.0
+      ):
+        raise ValueError(
+            "`check_overlap_atol` must be a finite float >= 0 or None, got "
+            f"{self.check_overlap_atol!r}."
+        )
+    return resolved_cond_dtype
+
+  def __post_init__(self):
+    if self.reverse_flow != self.input_loader.reverse_flow:
+      raise ValueError(
+          f"`reverse_flow` ({self.reverse_flow}) must match "
+          f"`input_loader.reverse_flow` ({self.input_loader.reverse_flow})."
+      )
+    resolved_cond_dtype = self._validate_runtime_settings()
+    if self.tspan is None:
+      if self.num_sampling_steps < 1:
+        raise ValueError(
+            f"`num_sampling_steps` must be >= 1, got {self.num_sampling_steps}."
+        )
+      self.tspan = jnp.linspace(
+          0.0, 1.0, self.num_sampling_steps + 1, dtype=jnp.float32
+      )
+    else:
+      tspan_np = np.asarray(self.tspan, dtype=np.float32)
+      if tspan_np.ndim != 1 or tspan_np.shape[0] < 2:
+        raise ValueError(
+            "`tspan` must be 1D with at least 2 points, got shape "
+            f"{tspan_np.shape}."
+        )
+      if not np.all(np.isfinite(tspan_np)):
+        raise ValueError("`tspan` must contain only finite values.")
+      self.tspan = jnp.asarray(tspan_np, dtype=jnp.float32)
+
+    self._solver = ParallelMultiFlowSolver.from_flax_module(
+        flow_model=self.flow_model,
+        segment_length=self.segment_length,
+        overlap_days=self.overlap_days,
+        solver_type=self.solver_type,
+        blend_mode=self.blend_mode,
+        time_to_channel=self.time_to_channel,
+        reverse_flow=self.reverse_flow,
+        micro_batch_size=self.micro_batch_size,
+        devices=self.devices,
+    )
+    # Validate window plan eagerly.
+    self._window_plan = compute_window_plan(
+        total_days=self.input_loader.num_days,
+        segment_length=self.segment_length,
+        overlap_days=self.overlap_days,
+        num_devices=len(self._solver.devices),
+        micro_batch_size=self.micro_batch_size,
+        max_segments_per_device=self.max_segments_per_device,
+    )
+    self._checkpoint_fingerprint = self._compute_checkpoint_fingerprint(
+        resolved_cond_dtype
+    )
+
+  def _compute_checkpoint_fingerprint(self, cond_dtype: Any) -> str:
+    """Computes a SHA-256 hex digest of semantically relevant sampling state.
+
+    Pure memory/I/O knobs (`micro_batch_size`, `gather_slab_size`, `time_chunk`)
+    are omitted so preempted runs can resume after tuning them. Super-window
+    layout identity (`max_segments_per_device`, `num_devices`, `window_bounds`)
+    is included only when `len(self._window_plan) > 1`.
+
+    Args:
+      cond_dtype: Resolved conditioning table dtype.
+
+    Returns:
+      Hex-encoded SHA-256 digest string.
+    """
+    tspan_bytes = np.asarray(self.tspan, dtype="<f4").tobytes()
+    payload: dict[str, Any] = {
+        **self.input_loader.source_fingerprint_payload(),
+        "segment_length": int(self.segment_length),
+        "overlap_days": int(self.overlap_days),
+        "solver_type": str(self.solver_type),
+        "blend_mode": str(self.blend_mode),
+        "reverse_flow": bool(self.reverse_flow),
+        "time_to_channel": bool(self.time_to_channel),
+        "tspan_hex": tspan_bytes.hex(),
+        "cond_dtype": str(np.dtype(cond_dtype)),
+        "model_identity": self.model_identity,
+    }
+    if len(self._window_plan) > 1:
+      payload["max_segments_per_device"] = self.max_segments_per_device
+      payload["num_devices"] = len(self._solver.devices)
+      payload["window_bounds"] = [
+          [s.start_day, s.window_days] for s in self._window_plan
+      ]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+  @property
+  def checkpoint_fingerprint(self) -> str:
+    """SHA-256 hex digest identifying checkpoint-compatible sampler settings."""
+    return self._checkpoint_fingerprint
+
+  @property
+  def window_plan(self) -> list[SuperWindowSpec]:
+    """Ordered list of `SuperWindowSpec` covering the full timeline."""
+    return self._window_plan
+
+  def _validate_checkpoint_fingerprint(
+      self, saved: Mapping[str, Any], path: epath.Path
+  ) -> None:
+    """Validates the `metadata_fingerprint` stored in an HDF5 checkpoint."""
+    if "metadata_fingerprint" not in saved:
+      raise ValueError(
+          f"Checkpoint {path} is missing `metadata_fingerprint`. Clear stale "
+          "window checkpoints before resuming."
+      )
+    raw = saved["metadata_fingerprint"]
+    got = (
+        raw.decode("utf-8") if isinstance(raw, (bytes, np.bytes_)) else str(raw)
+    )
+    if got != self._checkpoint_fingerprint:
+      raise ValueError(
+          f"Checkpoint {path} metadata fingerprint mismatch "
+          f"(got {got[:12]}, expected {self._checkpoint_fingerprint[:12]}). "
+          "Clear stale window checkpoints before changing horizon, sampling, "
+          "or windowing config."
+      )
+
+  def _checkpoint_paths(
+      self,
+      checkpoint_dir: epath.PathLike,
+      member_tag: str,
+      window_idx: int,
+  ) -> tuple[epath.Path, epath.Path]:
+    base = epath.Path(checkpoint_dir)
+    out_path = base / f"{member_tag}_window_{window_idx:04d}.hdf5"
+    pin_path = base / f"{member_tag}_window_{window_idx:04d}_pin.hdf5"
+    return out_path, pin_path
+
+  def _save_window_checkpoint(
+      self,
+      spec: SuperWindowSpec,
+      window_phys: np.ndarray | None,
+      right_pin: np.ndarray | None,
+      ckpt_out_path: epath.Path,
+      ckpt_pin_path: epath.Path | None,
+  ) -> None:
+    """Saves a window output (and optional right pin) on process 0."""
+
+    def _save() -> None:
+      if window_phys is None:
+        raise RuntimeError(
+            "Process 0 expected non-None `window_phys` for checkpointing."
+        )
+      _atomic_save_hdf5(
+          ckpt_out_path,
+          {
+              "samples": window_phys,
+              "metadata_fingerprint": self._checkpoint_fingerprint,
+          },
+      )
+      if (
+          spec.record_right_pin
+          and right_pin is not None
+          and ckpt_pin_path is not None
+      ):
+        _atomic_save_hdf5(
+            ckpt_pin_path,
+            {
+                "right_pin_history": right_pin,
+                "metadata_fingerprint": self._checkpoint_fingerprint,
+            },
+        )
+
+    run_rank0_checked(_save, f"debiasing_window_ckpt_{spec.window_idx}")
+
+  def _check_super_window_boundary(
+      self,
+      spec: SuperWindowSpec,
+      window_phys: np.ndarray | None,
+      prev_tail_phys: np.ndarray | None,
+  ) -> None:
+    """Checks pinned super-window overlap continuity in an isolated frame."""
+    if not spec.apply_left_pin or self.check_overlap_atol is None:
+      return
+    boundary_ok = True
+    max_diff = 0.0
+    if window_phys is not None and prev_tail_phys is not None:
+      head_phys = window_phys[: self.overlap_days]
+      if not (
+          np.all(np.isfinite(head_phys)) and np.all(np.isfinite(prev_tail_phys))
+      ):
+        boundary_ok = False
+        max_diff = float("inf")
+      else:
+        max_diff = float(np.max(np.abs(head_phys - prev_tail_phys)))
+        # Denormalized physical fields can have O(10^5) scale (e.g. MSLP in
+        # Pa), so check relative + absolute tolerance via `np.allclose`.
+        if not np.allclose(
+            head_phys,
+            prev_tail_phys,
+            rtol=self.check_overlap_atol,
+            atol=self.check_overlap_atol,
+        ):
+          boundary_ok = False
+    if not _broadcast_bool(boundary_ok):
+      raise ValueError(
+          "Super-window boundary mismatch between windows "
+          f"{spec.window_idx - 1} and {spec.window_idx}: "
+          f"max |diff| = {max_diff:.3e}."
+      )
+
+  def _iter_windows(
+      self,
+      checkpoint_dir: epath.PathLike | None = None,
+      member_tag: str | None = None,
+      collect_on_all_hosts: bool = True,
+  ):
+    """Yields `(window_spec, emitted_physical_array)` across all windows."""
+    tspan = self.tspan
+    if tspan is None:
+      raise RuntimeError("`tspan` was not initialized.")
+    tag = member_tag or self.input_loader.member_name
+    plan = self._window_plan
+    use_pin_io = len(plan) > 1 and self.overlap_days > 0
+    keep_output = collect_on_all_hosts or (jax.process_index() == 0)
+    h, w = self.input_loader.spatial_shape
+    c = self.input_loader.num_channels
+    num_steps = int(tspan.shape[0]) - 1
+    expected_pin_shape = (
+        num_steps,
+        self._solver.num_stages,
+        self.overlap_days,
+        h,
+        w,
+        c,
+    )
+
+    cond_np_dtype = self._validate_runtime_settings()
+    cond_mean_dev = replicate_to_mesh(
+        self.input_loader.cond_mean_table.astype(cond_np_dtype, copy=False),
+        self._solver.mesh,
+    )
+    cond_std_dev = replicate_to_mesh(
+        self.input_loader.cond_std_table.astype(cond_np_dtype, copy=False),
+        self._solver.mesh,
+    )
+    params_dev = replicate_to_mesh(self.model_variables, self._solver.mesh)
+
+    def _load_window_ckpt(
+        path: epath.Path, expected_shape: tuple[int, ...]
+    ) -> np.ndarray:
+      saved = hdf5_utils.read_all_arrays_as_dict(path)
+      self._validate_checkpoint_fingerprint(saved, path)
+      if "samples" not in saved:
+        raise ValueError(
+            f"Checkpoint {path} is missing `'samples'`. Clear stale window "
+            "checkpoints before resuming."
+        )
+      arr = np.asarray(saved["samples"], dtype=np.float32)
+      if arr.shape != expected_shape:
+        raise ValueError(
+            f"Checkpoint {path} has shape {arr.shape}, expected "
+            f"{expected_shape}. Clear stale window checkpoints before changing "
+            "horizon or windowing config."
+        )
+      return arr
+
+    def _load_pin_ckpt(path: epath.Path) -> np.ndarray:
+      pin_saved = hdf5_utils.read_all_arrays_as_dict(path)
+      self._validate_checkpoint_fingerprint(pin_saved, path)
+      if "right_pin_history" not in pin_saved:
+        raise ValueError(
+            f"Pin checkpoint {path} is missing `'right_pin_history'`. Clear "
+            "stale window checkpoints before resuming."
+        )
+      pin_arr = np.asarray(pin_saved["right_pin_history"], dtype=np.float32)
+      if pin_arr.shape != expected_pin_shape:
+        raise ValueError(
+            f"Pin checkpoint {path} has shape {pin_arr.shape}, expected "
+            f"{expected_pin_shape}. Clear stale window checkpoints before "
+            "changing solver or step configuration."
+        )
+      return pin_arr
+
+    prev_pin_history: np.ndarray | None = None
+    prev_tail_phys: np.ndarray | None = None
+
+    for idx, spec in enumerate(plan):
+      logging.info(
+          "Debiasing window %d / %d (days [%d, %d), active_segs=%d, "
+          "segs_per_device=%d, apply_pin=%s, record_pin=%s)",
+          spec.window_idx + 1,
+          len(plan),
+          spec.start_day,
+          spec.start_day + spec.window_days,
+          spec.layout.num_active_segments,
+          spec.layout.segments_per_device,
+          spec.apply_left_pin,
+          spec.record_right_pin,
+      )
+
+      ckpt_out_path = None
+      ckpt_pin_path = None
+      ckpt_ready = False
+      if checkpoint_dir is not None:
+        ckpt_out_path, ckpt_pin_path = self._checkpoint_paths(
+            checkpoint_dir, tag, spec.window_idx
+        )
+        local_exists = run_rank0_checked(
+            lambda out_p=ckpt_out_path, pin_p=ckpt_pin_path, rec=spec.record_right_pin: (
+                filesys.exists(out_p) and (not rec or filesys.exists(pin_p))
+            ),
+            f"debiasing_window_ckpt_exists_{spec.window_idx}",
+        )
+        ckpt_ready = _broadcast_bool(bool(local_exists))
+
+      window_phys: np.ndarray | None = None
+      if ckpt_ready and ckpt_out_path is not None:
+        logging.info(
+            "Resuming window %d from checkpoint %s",
+            spec.window_idx,
+            ckpt_out_path,
+        )
+        expected_win_shape = (spec.window_days, h, w, c)
+        if collect_on_all_hosts:
+          window_phys = _load_window_ckpt(ckpt_out_path, expected_win_shape)
+        else:
+          window_phys = run_rank0_checked(
+              lambda p=ckpt_out_path, s=expected_win_shape: _load_window_ckpt(
+                  p, s
+              ),
+              f"debiasing_window_ckpt_load_{spec.window_idx}",
+          )
+        # Defer loading `right_pin_history` until an uncached successor needs it
+        # so consecutive cached windows avoid extra existence broadcasts/races.
+        prev_pin_history = None
+      else:
+        if spec.apply_left_pin and prev_pin_history is None:
+          if checkpoint_dir is None:
+            raise RuntimeError(
+                f"Window {spec.window_idx} requires `left_pin_history` from "
+                f"window {spec.window_idx - 1}, but `checkpoint_dir` is None."
+            )
+          _, prev_pin_path = self._checkpoint_paths(
+              checkpoint_dir, tag, plan[idx - 1].window_idx
+          )
+          prev_pin_history = _load_pin_ckpt(prev_pin_path)
+
+        def _load_and_shard_window(
+            win_spec: SuperWindowSpec = spec,
+        ) -> tuple[Array, Array]:
+          if jax.process_count() > 1:
+            layout = win_spec.layout
+            starts = _segment_start_indices(layout)
+            k_local = layout.segments_per_device
+            state_global_shape = (
+                layout.num_devices,
+                k_local,
+                layout.segment_length,
+                h,
+                w,
+                c,
+            )
+            state_sharding = jax.sharding.NamedSharding(
+                self._solver.mesh,
+                P("segment", *((None,) * (len(state_global_shape) - 1))),
+            )
+            raw_intervals: list[tuple[int, int]] = []
+            for index in state_sharding.addressable_devices_indices_map(
+                state_global_shape
+            ).values():
+              if index is None:
+                raise ValueError("Expected non-None shard index tuple.")
+              dev_start = 0 if index[0].start is None else int(index[0].start)
+              dev_stop = (
+                  layout.num_devices
+                  if index[0].stop is None
+                  else int(index[0].stop)
+              )
+              for s_val in starts[dev_start * k_local : dev_stop * k_local]:
+                s_int = int(s_val)
+                raw_intervals.append((s_int, s_int + layout.segment_length))
+            merged_intervals = _merge_day_intervals(raw_intervals)
+            x_spans: list[tuple[int, np.ndarray]] = []
+            doy_spans: list[tuple[int, np.ndarray]] = []
+            for span_start, span_stop in merged_intervals:
+              x_span, doy_span = self.input_loader.load_normalized_window(
+                  win_spec.start_day + span_start, span_stop - span_start
+              )
+              x_spans.append((span_start, x_span))
+              doy_spans.append((span_start, doy_span))
+            state_s = _shard_series_spans_to_mesh(
+                x_spans,
+                (h, w, c),
+                layout,
+                self._solver.mesh,
+                dtype=np.float32,
+            )
+            doy_s = _shard_series_spans_to_mesh(
+                doy_spans,
+                (),
+                layout,
+                self._solver.mesh,
+                dtype=np.int32,
+            )
+            return state_s, doy_s
+
+          x_norm, doy_idx = self.input_loader.load_normalized_window(
+              win_spec.start_day, win_spec.layout.padded_days
+          )
+          state_s = _shard_series_to_mesh(
+              x_norm, win_spec.layout, self._solver.mesh, dtype=np.float32
+          )
+          doy_s = _shard_series_to_mesh(
+              doy_idx, win_spec.layout, self._solver.mesh, dtype=np.int32
+          )
+          return state_s, doy_s
+
+        # pylint: disable-next=protected-access
+        stitched_norm, right_pin = self._solver._integrate_sharded_window(
+            load_sharded_fn=_load_and_shard_window,
+            cond_mean_table=cond_mean_dev,
+            cond_std_table=cond_std_dev,
+            params=params_dev,
+            layout=spec.layout,
+            tspan=tspan,
+            left_pin_history=prev_pin_history if spec.apply_left_pin else None,
+            record_right_pin=spec.record_right_pin,
+            use_pin_io=use_pin_io,
+            gather_slab_size=self.gather_slab_size,
+            check_overlap_atol=self.check_overlap_atol,
+            return_on_host0_only=not collect_on_all_hosts,
+        )
+        if keep_output:
+          window_phys = self.input_loader.denormalize_window(
+              stitched_norm, start_day=spec.start_day, in_place=True
+          )
+        del stitched_norm
+        prev_pin_history = right_pin
+
+        if checkpoint_dir is not None and ckpt_out_path is not None:
+          self._save_window_checkpoint(
+              spec, window_phys, right_pin, ckpt_out_path, ckpt_pin_path
+          )
+        del right_pin
+
+      # Verify super-window boundary continuity on the pinned overlap region.
+      self._check_super_window_boundary(spec, window_phys, prev_tail_phys)
+
+      if window_phys is not None and self.overlap_days > 0:
+        prev_tail_phys = window_phys[-self.overlap_days :].copy()
+
+      emitted = (
+          window_phys[spec.emit_offset_in_window :]
+          if window_phys is not None
+          else np.empty((0, h, w, c), dtype=np.float32)
+      )
+      del window_phys
+      yield spec, emitted
+      del emitted
+
+  def sample_trajectory(
+      self,
+      checkpoint_dir: epath.PathLike | None = None,
+      member_tag: str | None = None,
+  ) -> dict[str, np.ndarray]:
+    """Runs time-coherent parallel debiasing and returns the full trajectory.
+
+    Args:
+      checkpoint_dir: Optional directory for per-window HDF5 checkpoints.
+      member_tag: Optional unique tag prefixing checkpoint filenames (defaults
+        to `input_loader.member_name`).
+
+    Returns:
+      Dictionary with `"time_stamps"` `(N,)` and `"output_array"`
+      `(N, lon, lat, vars)` in physical units (`float32`).
+    """
+    h, w = self.input_loader.spatial_shape
+    c = self.input_loader.num_channels
+    output_array = np.empty(
+        (self.input_loader.num_days, h, w, c), dtype=np.float32
+    )
+    for spec, emitted in self._iter_windows(
+        checkpoint_dir=checkpoint_dir,
+        member_tag=member_tag,
+        collect_on_all_hosts=True,
+    ):
+      output_array[spec.global_write_start : spec.global_write_end] = emitted
+      del emitted
+    return {
+        "time_stamps": self.input_loader.time_coords,
+        "output_array": output_array,
+    }
+
+  def generate_and_save(
+      self,
+      store_path: epath.PathLike,
+      variables: Sequence[str] | None = None,
+      time_chunk: int = 128,
+      checkpoint_dir: epath.PathLike | None = None,
+      member_tag: str | None = None,
+      overwrite: bool = True,
+      checkpoint_single_window: bool = False,
+  ) -> None:
+    """Debiases the trajectory and streams chunk-aligned writes to a Zarr store.
+
+    Pre-initializes the Zarr store lazily with Dask zeros and flushes strictly
+    `time_chunk`-aligned `region={"time": slice(...)}` blocks from Process 0,
+    bounding host RAM to a single super-window plus `O(time_chunk)` extra
+    write-path overhead even for 140-year trajectories. Writes a sibling
+    `.in_progress` marker before
+    initialization and removes it only after all days are written, so
+    preempted runs are reliably detected and resumed via `is_zarr_complete`.
+
+    Args:
+      store_path: Destination `.zarr` directory path.
+      variables: Optional variable name coordinate values of length `C`.
+      time_chunk: Zarr chunk size along `"time"`.
+      checkpoint_dir: Optional directory for per-window HDF5 resume checkpoints.
+      member_tag: Optional tag prefixing checkpoint filenames.
+      overwrite: If True, removes any pre-existing store at `store_path`.
+      checkpoint_single_window: If False (default) and the rollout consists of a
+        single window (`len(self.window_plan) == 1`), skips writing a redundant
+        full-horizon HDF5 checkpoint immediately prior to Zarr streaming (which
+        would otherwise triple peak host RAM inside `hdf5_utils.save_array_dict`
+        without enabling mid-rollout resume).
+
+    Raises:
+      ValueError: If `time_chunk < 1` or `len(variables) != num_channels`.
+      FileExistsError: If `overwrite=False` and `store_path` already exists.
+      RuntimeError: If the final written day count does not match `num_days`.
+    """
+    if time_chunk < 1:
+      raise ValueError(f"`time_chunk` must be >= 1, got {time_chunk}.")
+    # Re-validate mutable sampler settings before creating `.in_progress` or
+    # deleting an existing store when `overwrite=True`.
+    self._validate_runtime_settings()
+
+    n_days = self.input_loader.num_days
+    h, w = self.input_loader.spatial_shape
+    c = self.input_loader.num_channels
+    effective_chunk = min(time_chunk, n_days)
+
+    coords: dict[str, Any] = {
+        "time": self.input_loader.time_coords,
+        "longitude": self.input_loader.lon_coords,
+        "latitude": self.input_loader.lat_coords,
+    }
+    if variables is not None:
+      if len(variables) != c:
+        raise ValueError(
+            f"Length of `variables` ({len(variables)}) does not match "
+            f"channel count ({c})."
+        )
+      coords["variables"] = np.asarray(list(variables))
+
+    store_exists_local = run_rank0_checked(
+        lambda: filesys.exists(store_path), "debiasing_zarr_exists"
+    )
+    store_exists = _broadcast_bool(bool(store_exists_local))
+    if not overwrite and store_exists:
+      raise FileExistsError(
+          f"Zarr store already exists at {store_path} and `overwrite=False`."
+      )
+
+    marker_path = _zarr_in_progress_marker(store_path)
+
+    def _init_zarr() -> None:
+      logging.info("Initializing debiasing Zarr store at %s", store_path)
+      parent_dir = epath.Path(store_path).parent
+      if str(parent_dir) and not filesys.exists(parent_dir):
+        filesys.makedirs(parent_dir, exist_ok=True)
+      # Create `.in_progress` marker before initializing Zarr so a preemption
+      # at any point cannot leave a partial store mistaken as complete.
+      with filesys.open(marker_path, "w") as f:
+        f.write("in_progress\n")
+      if overwrite and filesys.exists(store_path):
+        logging.info("Existing Zarr store found at %s. Removing.", store_path)
+        filesys.rmtree(store_path)
+      init_ds = xr.Dataset({
+          "reflow": xr.DataArray(
+              da.zeros((n_days, h, w, c), dtype=np.float32),
+              dims=["time", "longitude", "latitude", "variables"],
+              coords=coords,
+          )
+      }).chunk({
+          "time": effective_chunk,
+          "longitude": -1,
+          "latitude": -1,
+          "variables": -1,
+      })
+      init_ds.to_zarr(store_path, consolidated=True, compute=False)
+
+    run_rank0_checked(_init_zarr, "debiasing_zarr_init")
+
+    remainder: np.ndarray | None = None
+    written_up_to = 0
+    num_windows = len(self._window_plan)
+    effective_ckpt_dir = checkpoint_dir
+    if (
+        checkpoint_dir is not None
+        and num_windows == 1
+        and not checkpoint_single_window
+    ):
+      logging.info(
+          "Skipping redundant single-window HDF5 checkpoint in "
+          "`generate_and_save` (streaming directly to %s).",
+          store_path,
+      )
+      effective_ckpt_dir = None
+
+    def _write_block(block: np.ndarray) -> None:
+      nonlocal written_up_to
+      n_block = block.shape[0]
+      if n_block == 0:
+        return
+      for pos in range(0, n_block, effective_chunk):
+        sub = block[pos : pos + effective_chunk]
+        write_end = written_up_to + sub.shape[0]
+        # Write one chunk-aligned unchunked NumPy slice per call so xarray
+        # bypasses `da.from_array` (which copies the full array) and Zarr's
+        # codec pipeline stages at most one `effective_chunk` at a time.
+        chunk_ds = xr.Dataset({
+            "reflow": xr.DataArray(
+                sub,
+                dims=["time", "longitude", "latitude", "variables"],
+            )
+        })
+        chunk_ds.to_zarr(
+            store_path,
+            compute=True,
+            region={"time": slice(written_up_to, write_end)},
+        )
+        del chunk_ds, sub
+        written_up_to = write_end
+
+    def _consume_emitted(arr: np.ndarray, is_last: bool) -> None:
+      nonlocal remainder
+      offset = 0
+      n_arr = arr.shape[0]
+      if remainder is not None:
+        need = effective_chunk - remainder.shape[0]
+        if n_arr < need:
+          combined = np.concatenate([remainder, arr], axis=0)
+          remainder = None
+          if is_last:
+            _write_block(combined)
+          else:
+            remainder = combined
+          return
+        first_chunk = np.concatenate([remainder, arr[:need]], axis=0)
+        remainder = None
+        _write_block(first_chunk)
+        del first_chunk
+        offset = need
+
+      remaining = n_arr - offset
+      if is_last:
+        if remaining > 0:
+          _write_block(arr[offset:])
+      else:
+        n_flush = (remaining // effective_chunk) * effective_chunk
+        if n_flush > 0:
+          _write_block(arr[offset : offset + n_flush])
+          offset += n_flush
+        if n_arr - offset > 0:
+          # Copy only the `< effective_chunk` tail so `arr` can be freed.
+          remainder = arr[offset:].copy()
+
+    for spec, emitted in self._iter_windows(
+        checkpoint_dir=effective_ckpt_dir,
+        member_tag=member_tag,
+        collect_on_all_hosts=False,
+    ):
+      is_last = spec.window_idx == num_windows - 1
+      run_rank0_checked(
+          lambda a=emitted, last=is_last: _consume_emitted(a, last),
+          f"debiasing_zarr_write_{spec.window_idx}",
+      )
+      del emitted
+
+    def _finalize_zarr() -> None:
+      if written_up_to != n_days:
+        raise RuntimeError(
+            f"Expected to write {n_days} days to {store_path}, but wrote "
+            f"{written_up_to}."
+        )
+      if filesys.exists(marker_path):
+        filesys.remove(marker_path)
+
+    run_rank0_checked(_finalize_zarr, "debiasing_zarr_done")
+    logging.info("Time-coherent debiasing saved to %s", store_path)
