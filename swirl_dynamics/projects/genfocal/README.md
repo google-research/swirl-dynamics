@@ -72,7 +72,7 @@ genfocal/
 │   └── figures/      # figures for the readmes and notebooks.
 ├── evaluation/       # contains example evaluation scripts.
 ├── figures/
-└── super-resolution/ # contains the code for the super-resolution step.
+└── super_resolution/ # contains the code for the super-resolution step.
     └── colabs/       # demo for super-resolution.
     └── configs/      # example configuration files.
 ```

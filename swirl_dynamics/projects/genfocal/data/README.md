@@ -77,8 +77,8 @@ visualizations.
 
 ### NAO
 GenFocal forecasts over the North Atlantic hurricane basin (NAO) for the months
-of June, July, and August for 2010-2019. The dataset is a Zarr file containing
-these variables:
+of August, September, and October for 2010-2019. The dataset is a Zarr file
+containing these variables:
  - wind speed at 10 meters
  - temperature at 2 meters
  - mean sea level pressure
@@ -106,8 +106,8 @@ The upper air variables are:
 
 ## LENS2
 The `gs://genfocal/data/lens2/` prefix contains two
-[LENS2](https://www.cesm.ucar.edu/community-projects/lens2) datasets. Both
-datasets have data at daily intervals for the period of 1960-2020.
+[LENS2](https://www.cesm.ucar.edu/community-projects/lens2) datasets with data
+at daily intervals. Their periods differ and are listed below.
 
 The surface variables are:
  - wind speed at 10 meters
@@ -120,11 +120,13 @@ The upper air variables are:
  - geopotential at 200 and 500 hPa
 
 ### LENS2_240x121_lonlat_1960-2020_10_vars_4_train_members.zarr
-This dataset contains 4 members of the LENS2 dataset:
+This dataset contains 4 members of the LENS2 dataset for the period of 1980-2020
+(the name says 1960, but the data starts in 1980):
 `gs://genfocal/data/lens2/lens2_240x121_lonlat_1960-2020_10_vars_4_train_members.zarr`
 
 ### LENS2_240x121_lonlat_1960-2100_10_vars_100_members.zarr
-This dataset contains all 100 members of the LENS2 dataset:
+This dataset contains all 100 members of the LENS2 dataset for the period of
+1960-2100:
 `gs://genfocal/data/lens2/lens2_240x121_lonlat_1960-2100_10_vars_100_members.zarr`
 
 ## License
