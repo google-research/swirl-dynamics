@@ -19,7 +19,8 @@ and *of* $B$ (domain-based naming; the PyTorch reference implementation names
 its discriminators after the generators instead); $\lVert\cdot\rVert_1$ is the
 **mean** absolute error over all entries (`l1_loss`); $\ell(p, t)$ is the
 adversarial criterion applied to a PatchGAN prediction map $p$ with the scalar
-target $t$ broadcast; $\operatorname{sg}$ is `stop_gradient`.
+target $t$ broadcast; $\mathrm{sg}(\cdot)$ is the stop-gradient operator
+(`jax.lax.stop_gradient`).
 
 **Generator step** (`CycleGANModel.generator_loss_and_samples`):
 
@@ -41,8 +42,8 @@ real batch and the samples generated in the generator step:
 
 ```math
 \begin{aligned}
-\mathcal{L}_D &= \tfrac12\big[\ell(D_A(a), 1) + \ell(D_A(\operatorname{sg} F(b)), 0)\big] \\
-&\quad + \tfrac12\big[\ell(D_B(b), 1) + \ell(D_B(\operatorname{sg} G(a)), 0)\big] \\
+\mathcal{L}_D &= \tfrac12\big[\ell(D_A(a), 1) + \ell(D_A(\mathrm{sg}(F(b))), 0)\big] \\
+&\quad + \tfrac12\big[\ell(D_B(b), 1) + \ell(D_B(\mathrm{sg}(G(a))), 0)\big] \\
 &\quad + \underbrace{\tfrac12\big[\ell(D_A(b), 0) + \ell(D_B(a), 0)\big]}_{\texttt{use\_crossed\_dis\_loss}}.
 \end{aligned}
 ```
@@ -62,9 +63,9 @@ optionally smoothed through `target_real_label`:
 *   Wasserstein critic [4]: $\ell(p, 1) = -\bar p$, $\ell(p, 0) = +\bar p$.
 
 **WGAN-GP** (`loss_functions.gradient_penalty`). With per-sample interpolates
-$\hat u = \alpha u + (1 - \alpha)\operatorname{sg}(\tilde u)$, $\alpha \sim
-\mathcal{U}(0, 1)$, and the per-sample critic score $s(\hat u) =
-\mathrm{mean}_{\text{patch}} D(\hat u)$,
+$\hat u = \alpha u + (1 - \alpha)\thinspace\mathrm{sg}(\tilde u)$, $\alpha \sim
+\mathcal{U}(0, 1)$, and the per-sample critic score $s(\hat u)$, defined as the
+mean of $D(\hat u)$ over patches,
 
 ```math
 \mathrm{GP} = \mathbb{E}_{\hat u}\Big[\big(\sqrt{\lVert\nabla_{\hat u} s(\hat u)\rVert_2^2 + \varepsilon_{\text{stab}}} - 1\big)^2\Big],

@@ -41,17 +41,18 @@ $\tfrac{1}{2}$ prefactor).
 
 ### Primal and Dual Entropic OT
 
-Given an entropic regularization parameter $\varepsilon > 0$ and the transport
-polytope $U(a, b) = \lbrace P \in \mathbb{R}_+^{n \times m} : P\mathbf{1}_m = a,
-P^\top\mathbf{1}_n = b \rbrace$, the primal entropic OT problem [1, 7] is
+Given an entropic regularization parameter $\varepsilon > 0$, the primal entropic
+OT problem [1, 7] over the transport polytope $U(a, b)$ is
 
 $$
+U(a, b) = \lbrace P \in \mathbb{R}_+^{n \times m} : P\mathbf{1}_m = a, P^\top\mathbf{1}_n = b \rbrace, \qquad
 \mathrm{OT}_\varepsilon(a, b) = \min_{P \in U(a, b)} \langle P, C \rangle + \varepsilon\thinspace\mathrm{KL}(P \Vert a \otimes b),
 $$
 
 where $\langle P, C \rangle = \sum_{i, j} P_{ij} C_{ij}$ is the bare transport
 cost and $\mathrm{KL}(P \Vert a \otimes b)$ is the generalized Kullback-Leibler
-divergence with respect to the product measure $(a \otimes b)_{ij} = a_i b_j$:
+divergence with respect to the product measure $a \otimes b$, whose entries are
+$a_i b_j$:
 
 $$
 \mathrm{KL}(P \Vert a \otimes b) = \sum_{i=1}^n \sum_{j=1}^m P_{ij}\left(\log\frac{P_{ij}}{a_i b_j} - 1\right) + \left(\sum_{i=1}^n a_i\right)\left(\sum_{j=1}^m b_j\right).
@@ -144,13 +145,16 @@ $$
 E_{\text{marg}}(u, v) = \lVert P\mathbf{1}_m - a \rVert_1 + \lVert P^\top\mathbf{1}_n - b \rVert_1 \le \tau,
 $$
 
-where the row and column marginals $(P\mathbf{1}_m)_i =
-\exp(\mathrm{logsumexp}_j((u_i + v_j - C_{ij})/\varepsilon))$ and
-$(P^\top\mathbf{1}_n)_j = \exp(\mathrm{logsumexp}_i((u_i + v_j -
-C_{ij})/\varepsilon))$ are computed in log space. Because $v^{(t+1)}$ is updated
-last in each sweep, the column marginal $P^\top\mathbf{1}_n = b$ is satisfied to
-machine precision when `eps_marginal = 0.0`, and $E_{\text{marg}}$ directly
-bounds the L1 distance between the coupling's row marginal and $a$ [6, 7].
+where the row and column marginals are computed in log space:
+
+$$
+(P\mathbf{1}_m)_i = \exp\big(\mathrm{logsumexp}_j\big((u_i + v_j - C_{ij})/\varepsilon\big)\big), \qquad
+(P^\top\mathbf{1}_n)_j = \exp\big(\mathrm{logsumexp}_i\big((u_i + v_j - C_{ij})/\varepsilon\big)\big).
+$$
+
+Because $v^{(t+1)}$ is updated last in each sweep, the column marginal
+$`P^\top\mathbf{1}_n = b`$ is satisfied to machine precision when
+`eps_marginal = 0.0`, and $E_{\text{marg}}$ directly bounds the L1 distance between the coupling's row marginal and $a$ [6, 7].
 
 **Potential increment (`criterion="potentials"`, legacy):**
 
@@ -198,7 +202,7 @@ where $c(x, y_j) = \sum_k \texttt{metric}(x_k - y_{jk})$ and $v =
 \texttt{out.gv}$ is the target scaling-gauge potential:
 
 *   **General `metric` validity**: Because `transport_fn` directly evaluates the
-    conditional expectation $\mathbb{E}_{P_\varepsilon}[Y \mid X = x]$ via
+    conditional expectation $`\mathbb{E}_{P_\varepsilon}[Y \mid X = x]`$ via
     `jax.nn.softmax` in log domain, it is valid for any user-supplied `metric`.
 *   **Why `weights` must not be passed again**: Because $v_j = g_j + \varepsilon
     \log b_j$ is in the scaling gauge, the target marginal weight $b_j$ is
@@ -235,8 +239,8 @@ Pooladian and Niles-Weed [2].
 ### Sinkhorn Divergence & Centered Map (`divergence.py`)
 
 Entropic regularization introduces a systematic shrinkage bias: even when two
-distributions are identical ($(X, a) = (Y, b)$), the self-transport cost is
-positive ($\mathrm{OT}_\varepsilon(a, a) > 0$) and $T_{\varepsilon, x \to x}(q)$
+distributions are identical, $(X, a) = (Y, b)$, the self-transport cost is
+positive ($`\mathrm{OT}_\varepsilon(a, a) > 0`$) and $T_{\varepsilon, x \to x}(q)$
 contracts query points toward the center of mass as $\varepsilon$ increases [3,
 4, 5]. The opt-in module `divergence.py` provides both the debiased divergence
 and the centered transport map.
@@ -248,7 +252,7 @@ $$
 S_\varepsilon(a, b) = \mathrm{OT}_\varepsilon(a, b) - \frac{1}{2}\mathrm{OT}_\varepsilon(a, a) - \frac{1}{2}\mathrm{OT}_\varepsilon(b, b),
 $$
 
-where $\mathrm{OT}_\varepsilon(a, b)$ is `ot_xy.entropic_ot_cost` and the
+where $`\mathrm{OT}_\varepsilon(a, b)`$ is `ot_xy.entropic_ot_cost` and the
 symmetric self-potentials $u_{xx}$ on $(X, a)$ and $v_{yy}$ on $(Y, b)$ are
 computed via the damped symmetric fixed-point iteration [4, Eq. 25]:
 
@@ -269,14 +273,14 @@ $$
 
 where $T_{\varepsilon, x \to y}$ is `solver.transport_fn(ot_xy.gv, y)` and
 $T_{\varepsilon, x \to x}$ is `solver.transport_fn(self_potential_x, x)`. When
-$(X, a) = (Y, b)$, $T^{\text{deb}}_\varepsilon(q) = q$ identically for all
+$(X, a) = (Y, b)$, $`T^{\text{deb}}_\varepsilon(q) = q`$ identically for all
 $\varepsilon > 0$.
 
 **Non-monotonicity caveat & `jacobian_min_eigenvalue` diagnostic [5]:** As
 analyzed by Pooladian, Cuturi, and Niles-Weed (2022) [5], $T_{\varepsilon, x \to
 y}$ is the gradient of a convex potential ($\tfrac{1}{2}\lVert q \rVert_2^2 -
 \tfrac{1}{2}f_{\varepsilon, x \to y}(q)$ has positive-semidefinite Hessian),
-whereas $T^{\text{deb}}_\varepsilon$ is a **difference** of convex gradients:
+whereas $`T^{\text{deb}}_\varepsilon`$ is a **difference** of convex gradients:
 
 $$
 T^{\text{deb}}_\varepsilon(q) = q - \frac{1}{2}\nabla\big(f_{\varepsilon, x \to y}(q) - f_{\varepsilon, x \to x}(q)\big).
@@ -304,7 +308,7 @@ pairwise cost of the dataset (for example, `epsilon_scale`
 $\cdot\thinspace\mathrm{median}(C)$, with `epsilon_scale = 0.01` in
 `configs/config_ks_1d.py` via `experiment.resolve_epsilon`).
 
-**Large-$\varepsilon$ regime (entropic shrinkage) [3, 5]:** As $\varepsilon /
+**Large $\varepsilon$ regime (entropic shrinkage) [3, 5]:** As $\varepsilon /
 \mathrm{median}(C) \gg 1$, the softmax weights flatten toward $w_j(x) \to b_j$
 and $T_\varepsilon(x)$ collapses toward the target mean $\sum_j b_j y_j$. Even
 for Gaussian measures $\mathcal{N}(0, \sigma_A^2)$ and $\mathcal{N}(0,
@@ -316,7 +320,7 @@ $$
 T_\varepsilon^{\text{Gauss}}(x) = \alpha_\varepsilon x, \qquad \alpha_\varepsilon = \frac{\sqrt{\sigma_A^2\sigma_B^2 + \varepsilon^2/16} - \varepsilon/4}{\sigma_A^2} = \frac{2\sigma_B^2}{\sqrt{4\sigma_A^2\sigma_B^2 + \varepsilon^2/4} + \varepsilon/2} < \frac{\sigma_B}{\sigma_A}.
 $$
 
-**Small-$\varepsilon$ regime (approximation bound vs. conditioning) [1, 6]:** On
+**Small $\varepsilon$ regime (approximation bound vs. conditioning) [1, 6]:** On
 discrete uniform clouds of size $n$, the primal suboptimality satisfies the
 sandwich bound [1, 6]
 
