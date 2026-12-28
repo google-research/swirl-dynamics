@@ -21,7 +21,7 @@ For paired or unpaired samples $(x_0, x_1) \sim \pi$ with $t \in [0, 1]$, the
 linear rectified-flow interpolant and target velocity are
 
 $$
-x_t = (1 - t) x_0 + t x_1, \qquad v^*(x_t, t) = \mathbb{E}[x_1 - x_0 \mid x_t].
+x_t = (1 - t) x_0 + t x_1, \qquad v^{\ast}(x_t, t) = \mathbb{E}[x_1 - x_0 \mid x_t].
 $$
 
 `ReFlowModel` (unconditional) and `ConditionalReFlowModel` (conditioning on
@@ -42,7 +42,7 @@ optional time-independent spatial/channel weight array `weighted_norm` of shape
 `(1, *input_shape)` (e.g., latitude weighting in `main_train_ens.py`; defaults
 to `1.0`). Note that the objective computes an elementwise mean (`jnp.mean`)
 rather than a summed squared $L^2$ norm. At inference, samples are transported
-from $x_0$ to $\hat{x}_1$ by integrating the probability-flow ODE
+from $x_0$ to $`\hat{x}_1`$ by integrating the probability-flow ODE
 
 $$
 \frac{d x_t}{dt} = v_\theta(x_t, t \mid c), \qquad t \in [0, 1],
@@ -69,7 +69,7 @@ using the ODE integrators in `swirl_dynamics.lib.solvers` (wrapped in
 
 ### Evaluation Metrics (`evaluation_metrics.py`)
 
-`evaluation_metrics.py` compares input ($x_0$), debiased ($\hat{x}_1$), and
+`evaluation_metrics.py` compares input ($x_0$), debiased ($`\hat{x}_1`$), and
 reference ($x_1$) ensembles across climate variables:
 
 * **`radial_spectra` & `log_energy_error`**: Sums 2D FFT squared-magnitude

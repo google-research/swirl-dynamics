@@ -38,8 +38,10 @@ v(x_t, t) = u(x_t, t, s) + (t - s)\frac{d}{dt} u(x_t, t, s)
 \partial_t u(x_t, t, s)\big).
 $$
 
-Original MeanFlow [2] forms a regression target
-$u_{\mathrm{tgt}} = v_c - (t - s)\operatorname{sg}(\frac{d}{dt} u_\theta)$
+Below, $\mathrm{sg}(\cdot)$ denotes the stop-gradient operator
+(`jax.lax.stop_gradient`): it returns its argument unchanged in the forward pass
+and has zero derivative. Original MeanFlow [2] forms a regression target
+$u_{\mathrm{tgt}} = v_c - (t - s)\thinspace\mathrm{sg}(\frac{d}{dt} u_\theta)$
 using the noisy conditional tangent $v_c = x_1 - x_0$ inside the JVP, causing
 target variance that depends on $\theta$. Improved Mean Flows [1] reformulates
 the objective as a **$v$-loss** by predicting the $x_t$-measurable **compound
@@ -47,20 +49,20 @@ velocity** (`flow_map.compute_compound_velocity`):
 
 $$
 V_\theta(x_t, t, s) = u_\theta(x_t, t, s) +
-(t - s)\thinspace\operatorname{sg}\Big(
-  \partial_x u_\theta(x_t, t, s)\thinspace\operatorname{sg}\big(v_\theta(x_t, t)\big) +
+(t - s)\thinspace\mathrm{sg}\Big(
+  \partial_x u_\theta(x_t, t, s)\thinspace\mathrm{sg}\big(v_\theta(x_t, t)\big) +
   \partial_t u_\theta(x_t, t, s)
 \Big),
 $$
 
 evaluated with a single forward-mode `jax.jvp` along tangent
-$(\operatorname{sg}(v_\theta(x_t, t)), 1, 0)$ and regressed against
-$\operatorname{sg}(v_{\mathrm{tgt}})$ under the adaptive per-sample loss
+$(\mathrm{sg}(v_\theta(x_t, t)), 1, 0)$ and regressed against
+$\mathrm{sg}(v_{\mathrm{tgt}})$ under the adaptive per-sample loss
 (`flow_map.adaptive_weighted_loss`, default $p = 1.0$, $c = 10^{-2}$):
 
 $$
 \mathcal{L}_{\mathrm{adapt}}(e) = \mathbb{E}_b\left[
-  \frac{\bar{e}_b^2}{\operatorname{sg}\big((\bar{e}_b^2 + c)^p\big)}
+  \frac{\bar{e}_b^2}{\mathrm{sg}\big((\bar{e}_b^2 + c)^p\big)}
 \right],
 \qquad
 \bar{e}_b^2 = \mathrm{mean}_{\mathrm{spatial,ch}}(e_b^2).
@@ -75,9 +77,9 @@ tangent has zero conditional sampling variance given $(x_t, t)$.
 
 * **Boundary realization (`use_aux_v_head=False`)**: Sets
   $v_\theta(x_t, t) = u_\theta(x_t, t, t)$ evaluated under `stop_gradient`
-  (supervised via diagonal samples $s = t$, default
-  `diagonal_sampling_rate=0.5`, where
-  $V_\theta(x_t, t, t) = u_\theta(x_t, t, t)$).
+  (supervised via diagonal samples $s = t$, for which
+  $V_\theta(x_t, t, t) = u_\theta(x_t, t, t)$; default
+  `diagonal_sampling_rate=0.5`).
   Compatible with any standard two-time backbone including
   `flow_map.RescaledMeanFlowUNet`.
 * **Auxiliary $v$-head (`use_aux_v_head=True`)**: Evaluates
@@ -86,8 +88,8 @@ tangent has zero conditional sampling variance given $(x_t, t)$.
   trained jointly with
 
 $$
-\mathcal{L} = \mathcal{L}_{\mathrm{adapt}}\big(V_\theta - \operatorname{sg}(v_{\mathrm{tgt}})\big) +
-\lambda_v\thinspace\mathcal{L}_{\mathrm{adapt}}\big(v_\theta - \operatorname{sg}(v_{\mathrm{tgt}})\big).
+\mathcal{L} = \mathcal{L}_{\mathrm{adapt}}\big(V_\theta - \mathrm{sg}(v_{\mathrm{tgt}})\big) +
+\lambda_v\thinspace\mathcal{L}_{\mathrm{adapt}}\big(v_\theta - \mathrm{sg}(v_{\mathrm{tgt}})\big).
 $$
 
 During initialization (`initialize`), both heads are initialized via
@@ -115,13 +117,13 @@ inject `cond["cfg_scale"]` and omit `cfg_t_min`/`cfg_t_max`):
 3. Condition the network on $(\tilde{c}, \Omega)$ where
    $\Omega = (\omega, t_{\min}, t_{\max})$, set effective scale
    $\omega_{\mathrm{eff}} = \omega$ when
-   $(d = 0) \land (t_{\min} \le t \le t_{\max})$ else $1.0$ (so
-   $\omega_{\mathrm{eff}} \ge 1$ guarantees contraction factor
-   $\rho = 1 - 1/\omega_{\mathrm{eff}} \in [0, 1)$), and form the
-   Appendix A Eq. 17 target (`flow_map.compute_guided_velocity_target`):
+   $(d = 0) \land (t_{\min} \le t \le t_{\max})$ else $1.0$, and form the
+   Appendix A Eq. 17 target below (`flow_map.compute_guided_velocity_target`).
+   Because $\omega_{\mathrm{eff}} \ge 1$, its contraction factor
+   $\rho = 1 - 1/\omega_{\mathrm{eff}}$ lies in $[0, 1)$:
 
 $$
-v_{\mathrm{tgt}} = \operatorname{sg}\left(
+v_{\mathrm{tgt}} = \mathrm{sg}\left(
   v_{\mathrm{base}} +
   \left(1 - \frac{1}{\omega_{\mathrm{eff}}}\right)
     \big(v_\theta(x_t, t \mid \tilde{c}, \Omega) -
@@ -130,12 +132,12 @@ v_{\mathrm{tgt}} = \operatorname{sg}\left(
 $$
 
 At equilibrium,
-$v_\theta(x_t, t \mid \varnothing, \Omega) = v^*(x_t, t \mid \varnothing)$ and
+$v_\theta(x_t, t \mid \varnothing, \Omega) = v^{\ast}(x_t, t \mid \varnothing)$ and
 
 $$
 v_\theta(x_t, t \mid c, \Omega) =
-\omega_{\mathrm{eff}}\thinspace v^*(x_t, t \mid c) +
-(1 - \omega_{\mathrm{eff}})\thinspace v^*(x_t, t \mid \varnothing),
+\omega_{\mathrm{eff}}\thinspace v^{\ast}(x_t, t \mid c) +
+(1 - \omega_{\mathrm{eff}})\thinspace v^{\ast}(x_t, t \mid \varnothing),
 $$
 
 while setting $\omega = 1.0$ recovers exact unguided sampling from the same

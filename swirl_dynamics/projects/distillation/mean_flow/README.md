@@ -39,14 +39,15 @@ $$
 
 `MeanFlowModel` and `ConditionalMeanFlowModel` compute $\frac{d}{dt} u_\theta$
 via a single forward-mode `jax.jvp` along tangent $(v_t, 1, 0)$, form the
-stop-gradient target
-$u_{\mathrm{tgt}} = \operatorname{sg}(v_t - (t - s)\frac{d}{dt} u_\theta)$,
-and minimize the adaptive per-sample weighted MSE
+target
+$u_{\mathrm{tgt}} = \mathrm{sg}(v_t - (t - s)\frac{d}{dt} u_\theta)$,
+where $\mathrm{sg}(\cdot)$ denotes stop-gradient (`jax.lax.stop_gradient`), and
+minimize the adaptive per-sample weighted MSE
 (`flow_map.adaptive_weighted_loss`):
 
 $$
 \mathcal{L}_{\mathrm{MF}}(\theta) = \mathbb{E}_b\left[
-  \frac{\bar{e}_b^2}{\operatorname{sg}\big((\bar{e}_b^2 + c)^p\big)}
+  \frac{\bar{e}_b^2}{\mathrm{sg}\big((\bar{e}_b^2 + c)^p\big)}
 \right], \qquad
 \bar{e}_b^2 = \mathrm{mean}_{\mathrm{spatial,ch}}\big((u_\theta - u_{\mathrm{tgt}})^2\big).
 $$
@@ -61,9 +62,9 @@ $u(x_t, t, s) = v(x_s, s) + (t - s)\thinspace \partial_s u(x_t, t, s)$.
 single primal pass using `jax.linearize` and averages the per-sample squared
 residuals against $u_{\mathrm{tgt}, t}$ and $u_{\mathrm{tgt}, s}$. Note that
 $v_s$ is evaluated at the random interpolant state $x_s$, which assumes
-non-crossing interpolant trajectories (when paths cross, exact
+non-crossing interpolant trajectories. When paths cross, exact
 $s$-differentiation requires the probability-flow ODE pullback
-$x(s) = x_t - (t - s) u(x_t, t, s)$).
+$x(s) = x_t - (t - s) u(x_t, t, s)$.
 
 ### 3. Time Sampling & Backward Multi-Step Generation
 
