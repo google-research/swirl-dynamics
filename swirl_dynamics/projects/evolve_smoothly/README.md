@@ -2,7 +2,7 @@
 
 ## Abstract
 
-We present a data-driven, space-time continuous framework to learn surrogate models for complex physical systems described by advection-dominated partial differential equations. Those systems have slow-decaying Kolmogorov $$n$$-width that hinders standard methods, including reduced order modeling, from producing high-fidelity simulations at low cost. In this work, we construct hypernetwork-based latent dynamical models directly on the parameter space of a compact representation network. We leverage the expressive power of the network and a specially designed consistency-inducing regularization to obtain latent trajectories that are both low-dimensional and smooth. These properties render our surrogate models highly efficient at inference time. We show the efficacy of our framework by learning models that generate accurate multi-step rollout predictions at much faster inference speed compared to competitors, for several challenging examples.
+We present a data-driven, space-time continuous framework to learn surrogate models for complex physical systems described by advection-dominated partial differential equations. Those systems have slow-decaying Kolmogorov $n$-width that hinders standard methods, including reduced order modeling, from producing high-fidelity simulations at low cost. In this work, we construct hypernetwork-based latent dynamical models directly on the parameter space of a compact representation network. We leverage the expressive power of the network and a specially designed consistency-inducing regularization to obtain latent trajectories that are both low-dimensional and smooth. These properties render our surrogate models highly efficient at inference time. We show the efficacy of our framework by learning models that generate accurate multi-step rollout predictions at much faster inference speed compared to competitors, for several challenging examples.
 
 ## Datasets
 
@@ -15,7 +15,7 @@ To download the datasets, first follow the
 CLI options) to copy the dataset to a local directory
 
 ```.bash
-gcloud storage cp gs://gresearch/swirl_dynamics/hdf5/pde/1d/{dataset_path}
+gcloud storage cp gs://gresearch/swirl_dynamics/hdf5/pde/1d/{dataset_path} .
 ```
 where `{dataset_path}` is one of the paths listed in the table below. The dataset will be downloaded to your current directory.
 

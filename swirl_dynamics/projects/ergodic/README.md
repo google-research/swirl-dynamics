@@ -10,7 +10,7 @@ We analyze our approach on several well known dynamical systems, including the L
 
 ## Getting started
 
-We provide a [demo](./colabs/demo.ipynb) illustrating how to run the experiments in a notebook environment.
+We provide a [demo](./colabs/demo_training.ipynb) illustrating how to run the experiments in a notebook environment.
 
 ## Training
 
@@ -43,5 +43,5 @@ To download the datasets, first follow the [instructions](https://docs.cloud.goo
 Then simply run the following command (see [here](https://docs.cloud.google.com/sdk/gcloud/reference/storage/cp) for more CLI options) to copy the dataset to a local directory
 
 ```.bash
-gcloud storage cp gs://gresearch/swirl_dynamics/hdf5/pde/1d/`ks_trajectories.hdf5`
+gcloud storage cp gs://gresearch/swirl_dynamics/hdf5/pde/1d/ks_trajectories.hdf5 .
 ```
