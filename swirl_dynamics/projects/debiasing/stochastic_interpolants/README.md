@@ -38,15 +38,20 @@ $\alpha(1) = \beta(0) = \gamma(0) = \gamma(1) = 0$.
 
 ### Training Objectives (`swirl_dynamics.lib.flow_matching.losses` & `.models`)
 
-* **Velocity matching (`velocity_loss`)**: Regresses $v_\theta(x_t, t)$ onto
-  $\dot{x}_t = \dot{\alpha}(t) x_0 + \dot{\beta}(t) x_1 + \dot{\gamma}(t) z$
-  via elementwise MSE (`jnp.mean(jnp.square(...))`, scaled by $1/d$ relative to
-  unnormalized $\lVert \cdot \rVert_2^2$):
-  $$
-  \mathcal{L}_v(\theta) = \mathbb{E}_{t, x_0, x_1, z}\Big[
-    \mathrm{mean}\big((v_\theta(x_t, t) - \dot{x}_t)^2\big)
-  \Big].
-  $$
+The velocity objective regresses $v_\theta(x_t, t)$ onto the time derivative of
+the interpolant:
+
+$$
+\dot{x}_t = \dot{\alpha}(t) x_0 + \dot{\beta}(t) x_1 + \dot{\gamma}(t) z,
+\qquad
+\mathcal{L}_v(\theta) = \mathbb{E}_{t, x_0, x_1, z}\Big[
+  \mathrm{mean}\big((v_\theta(x_t, t) - \dot{x}_t)^2\big)
+\Big].
+$$
+
+* **Velocity matching (`velocity_loss`)**: Elementwise MSE
+  (`jnp.mean(jnp.square(...))`) as written above. Per sample, it equals the
+  squared Euclidean norm of the residual divided by its dimension $d$.
 * **Score matching (`score_loss`)**: Elementwise MSE regressing
   $s_\theta(x_t, t)$ onto $-\gamma(t)^{-1} z$ when $\gamma(t) > 0$.
 * **Denoising (`denoising_loss`)**: Elementwise MSE regressing

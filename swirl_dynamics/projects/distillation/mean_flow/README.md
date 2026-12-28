@@ -1,107 +1,23 @@
-# Mean Flows for One-Step Generative Modeling
+# Mean Flows
 
-JAX/Flax implementation of **Mean Flows** [1] for from-scratch one-step (1-NFE)
-and few-step generative modeling and teacher distillation.
+JAX/Flax implementation of **Mean Flows** [1], a method for training a network
+that generates a sample in one network evaluation (1 NFE) or a few. The network
+can be trained from scratch or distilled from a frozen flow-matching teacher.
 
-Within `swirl_dynamics.projects.distillation`, this package sits alongside
-`../flow_map_matching` [2, 3]. All core mean-flow models, time samplers,
-rescaled UNet backbones, and EMA trainers have graduated to
-`swirl_dynamics.lib.flow_map`; the modules in this folder are
-backwards-compatible re-export shims.
+The models, samplers, backbones, and trainers live in
+[`lib/flow_map`](https://github.com/google-research/swirl-dynamics/tree/main/swirl_dynamics/lib/flow_map),
+and new code should import them from there. The Python modules in this folder
+re-export them so that older imports keep working. Related packages:
 
-## Mathematical Formulation & Conventions
-
-Let $x_0 \sim p_{\mathrm{data}}$ (`batch["x_0"]`) and
-$x_1 \sim p_{\mathrm{prior}}$ (`batch["x_1"]`) be connected by the linear
-interpolant $x_t = (1 - t) x_0 + t x_1$ (`flow_matching.RectifiedFlow`) with
-instantaneous velocity $v(x_t, t) = \mathbb{E}[x_1 - x_0 \mid x_t]$ (or a
-frozen teacher $v_\phi(x_t, t)$ when `flow_model` is provided).
-
-### 1. Average Velocity & the MeanFlow Identity
-
-For ordered times $t \ge s \in [0, 1]$ (`s` denotes $r$ in [1]), the average
-velocity along the probability-flow ODE
-$\frac{dx_\tau}{d\tau} = v(x_\tau, \tau)$ is defined as
-
-$$
-u(x_t, t, s) = \frac{1}{t - s} \int_s^t v(x_\tau, \tau)\thinspace d\tau.
-$$
-
-Differentiating
-$(t - s) u(x_t, t, s) = \int_s^t v(x_\tau, \tau)\thinspace d\tau$ with respect
-to $t$ yields the **MeanFlow identity** [1]:
-
-$$
-u(x_t, t, s) = v(x_t, t) - (t - s)\frac{d}{dt} u(x_t, t, s), \qquad
-\frac{d}{dt} u(x_t, t, s) = \partial_x u(x_t, t, s)\thinspace v(x_t, t) +
-\partial_t u(x_t, t, s).
-$$
-
-`MeanFlowModel` and `ConditionalMeanFlowModel` compute $\frac{d}{dt} u_\theta$
-via a single forward-mode `jax.jvp` along tangent $(v_t, 1, 0)$, form the
-stop-gradient target
-$u_{\mathrm{tgt}} = \operatorname{sg}(v_t - (t - s)\frac{d}{dt} u_\theta)$,
-and minimize the adaptive per-sample weighted MSE
-(`flow_map.adaptive_weighted_loss`):
-
-$$
-\mathcal{L}_{\mathrm{MF}}(\theta) = \mathbb{E}_b\left[
-  \frac{\bar{e}_b^2}{\operatorname{sg}\big((\bar{e}_b^2 + c)^p\big)}
-\right], \qquad
-\bar{e}_b^2 = \mathrm{mean}_{\mathrm{spatial,ch}}\big((u_\theta - u_{\mathrm{tgt}})^2\big).
-$$
-
-### 2. Symmetric $(t, s)$ MeanFlow (`ConditionalSymmetricMeanFlowModel`)
-
-Differentiating
-$(t - s) u(x_t, t, s) = \int_s^t v(x_\tau, \tau)\thinspace d\tau$ with respect
-to the lower endpoint $s$ gives the complementary identity
-$u(x_t, t, s) = v(x_s, s) + (t - s)\thinspace \partial_s u(x_t, t, s)$.
-`ConditionalSymmetricMeanFlowModel` evaluates both directional derivatives in a
-single primal pass using `jax.linearize` and averages the per-sample squared
-residuals against $u_{\mathrm{tgt}, t}$ and $u_{\mathrm{tgt}, s}$. Note that
-$v_s$ is evaluated at the random interpolant state $x_s$, which assumes
-non-crossing interpolant trajectories (when paths cross, exact
-$s$-differentiation requires the probability-flow ODE pullback
-$x(s) = x_t - (t - s) u(x_t, t, s)$).
-
-### 3. Time Sampling & Backward Multi-Step Generation
-
-`flow_map.time_sampler_mean_flow` draws $(t, s)$ with $t \ge s$ (optionally
-from `flow_map.logit_normal_dist`), setting $s = t$ with probability
-`diagonal_sampling_rate` (default `0.25`) to supervise the boundary condition
-$u_\theta(x_t, t, t) = v(x_t, t)$.
-
-At inference, samples flow **backward** from $t = 1$
-($x_1 \sim p_{\mathrm{prior}}$) to $t = 0$ ($x_0 \sim p_{\mathrm{data}}$) using
-`flow_map.sample_backward_mean_flow` over a descending partition
-$1 = \tau_0 > \tau_1 > \dots > \tau_K = 0$:
-
-$$
-x^{(k + 1)} = x^{(k)} - (\tau_k - \tau_{k + 1})\thinspace
-u_\theta\big(x^{(k)}, \tau_k, \tau_{k + 1} \mid c\big), \qquad
-x_0 = x_1 - u_\theta(x_1, 1, 0 \mid c) \text{ for } K = 1.
-$$
-
-### 4. Sign & Direction Convention vs. `flow_map_matching`
-
-| Package | Transport Direction | 1-NFE Formula | Multi-Step Helper |
-| :--- | :--- | :--- | :--- |
-| `flow_map_matching` | Forward $x_0 \to x_1$ ($0 \to 1$) | $x_1 = X_{0, 1}(x_0)$ or $x_0 + u_\theta(x_0, 1, 0)$ | `flow_map.sample_forward_flow_map` |
-| `mean_flow` | Backward $x_1 \to x_0$ ($1 \to 0$) | $x_0 = x_1 - u_\theta(x_1, 1, 0 \mid c)$ | `flow_map.sample_backward_mean_flow` |
-
-## Code Map
-
-| File | Role |
+| Package | Contents |
 | :--- | :--- |
-| `models.py` | Re-export shim for `MeanFlowModel`, `ConditionalMeanFlowModel`, `ConditionalSymmetricMeanFlowModel`, `RescaledMeanFlowUNet`, and time samplers (`logit_normal_dist`, `time_sampler_mean_flow`) from `lib.flow_map`. |
-| `trainers.py` | Re-export shim for `MeanFlowTrainState`, `MeanFlowTrainer`, and `DistributedMeanFlowTrainer` (`lib.flow_map`). |
-| `plot_figures.py` | `PlotSamples` TensorBoard callback for generated 2-D samples. |
-| `configs/config_1d.py` | `ml_collections.ConfigDict` for the 1-D class-conditional MeanFlow demo. |
-| `colab/demo_mean_flow.ipynb` | Fast CPU demo training class-conditional MeanFlow from scratch (1/2/4 NFE). |
-| `colabs/mean_flow_demo_mnist.ipynb` | Extended conditional MNIST MeanFlow tutorial notebook. |
+| [`improved_mean_flow`](https://github.com/google-research/swirl-dynamics/tree/main/swirl_dynamics/projects/distillation/improved_mean_flow) | A lower-variance objective [2] with guidance that can be changed at sampling time. |
+| [`flow_map_matching`](https://github.com/google-research/swirl-dynamics/tree/main/swirl_dynamics/projects/distillation/flow_map_matching) | Lagrangian flow-map distillation and self-distillation [3, 4]. |
 
 ## Quick Start
+
+This example trains a small class-conditional model on 1-D sine waves and then
+samples from it in one step:
 
 ```python
 import jax
@@ -109,6 +25,18 @@ import jax.numpy as jnp
 import optax
 from swirl_dynamics.lib import flow_map
 from swirl_dynamics.lib import flow_matching
+
+
+def batches(rng, batch_size=32):
+  """Yields toy batches: class k is a sine wave with frequency k + 1."""
+  grid = jnp.linspace(0.0, 2.0 * jnp.pi, 32, endpoint=False)
+  while True:
+    rng, label_rng, noise_rng = jax.random.split(rng, 3)
+    label = jax.random.randint(label_rng, (batch_size,), 0, 3)
+    x_0 = jnp.sin((label[:, None] + 1) * grid)[..., None]
+    x_1 = jax.random.normal(noise_rng, x_0.shape)
+    yield {"x_0": x_0, "x_1": x_1, "emb:label": label}
+
 
 net = flow_map.RescaledMeanFlowUNet(
     out_channels=1,
@@ -137,36 +65,162 @@ trainer = flow_map.MeanFlowTrainer(
     rng=jax.random.PRNGKey(0),
     optimizer=optax.adam(1e-3),
 )
-# Train via `trainer.train(batch_iter, num_steps=...)` before using EMA weights
-# (or pass `use_ema=False` to test untrained wiring, since `optax.ema` starts at
-# zeros).
+trainer.train(batches(jax.random.PRNGKey(1)), num_steps=100)
+
 infer_fn = flow_map.MeanFlowTrainer.inference_fn_from_state_dict(
     trainer.train_state, net, use_ema=True
 )
-x_1 = jax.random.normal(jax.random.PRNGKey(1), (8, 32, 1))
+x_1 = jax.random.normal(jax.random.PRNGKey(2), (8, 32, 1))
 cond = {"emb:label": jnp.zeros((8,), dtype=jnp.int32)}
 x_0_hat = flow_map.sample_backward_mean_flow(
     infer_fn, x_1, num_steps=1, cond=cond
 )
 ```
 
-## Interactive Demos
+One hundred steps are enough to check the setup but not to produce good samples.
+The exponential moving average (EMA) of the weights starts at zero, so pass
+`use_ema=False` to evaluate a model that has not been trained.
 
-* **Self-contained CPU demo**:
-  [`colab/demo_mean_flow.ipynb`](colab/demo_mean_flow.ipynb) trains a
-  class-conditional 1-D bimodal waveform generator from scratch and compares
-  1-, 2-, and 4-NFE backward sampling.
-* **MNIST tutorial**:
-  [`colabs/mean_flow_demo_mnist.ipynb`](colabs/mean_flow_demo_mnist.ipynb).
+Two notebooks go further:
+
+* [`colab/demo_mean_flow.ipynb`](colab/demo_mean_flow.ipynb) runs on a CPU. It
+  trains a class-conditional generator of 1-D bimodal waveforms and compares
+  sampling with 1, 2, and 4 steps.
+* [`colabs/mean_flow_demo_mnist.ipynb`](colabs/mean_flow_demo_mnist.ipynb) is a
+  longer tutorial on conditional MNIST generation.
+
+## Notation
+
+| Symbol | Meaning | In the code |
+| :--- | :--- | :--- |
+| $x_0$ | Data sample | `batch["x_0"]` |
+| $x_1$ | Prior (noise) sample | `batch["x_1"]` |
+| $t$, $s$ | Upper and lower times, $0 \le s \le t \le 1$ | `time_t`, `time_s` |
+| $x_t$ | Interpolant $(1 - t) x_0 + t x_1$ | `flow_matching.RectifiedFlow` |
+| $v(x_t, t)$ | Instantaneous velocity $\mathbb{E}[x_1 - x_0 \mid x_t]$ | |
+| $v_t$ | Training signal for $v(x_t, t)$ | $x_1 - x_0$, or the teacher `flow_model` if set |
+| $u_\theta(x_t, t, s)$ | Predicted average velocity between $s$ and $t$ | `mean_flow_model` |
+| $\mathrm{sg}(\cdot)$ | Stop-gradient: returns its argument unchanged, with zero derivative | `jax.lax.stop_gradient` |
+
+The lower time $s$ is called $r$ in [1].
+
+**Direction of transport.** This package generates backward in time, from noise
+at $t = 1$ to data at $t = 0$. The `flow_map_matching` package runs forward:
+
+| Package | Direction | One-step formula | Multi-step sampler |
+| :--- | :--- | :--- | :--- |
+| `mean_flow` | $x_1 \to x_0$ | $x_0 = x_1 - u_\theta(x_1, 1, 0)$ | `flow_map.sample_backward_mean_flow` |
+| `flow_map_matching` | $x_0 \to x_1$ | $x_1 = X_{0, 1}(x_0)$ or $x_0 + u_\theta(x_0, 1, 0)$ | `flow_map.sample_forward_flow_map` |
+
+## Method
+
+### 1. Average velocity
+
+Flow matching learns the instantaneous velocity $v(x_t, t)$, so sampling has to
+integrate the ODE $\frac{d x_\tau}{d\tau} = v(x_\tau, \tau)$ in many small
+steps. MeanFlow learns the average velocity over the interval $[s, t]$ instead:
+
+$$
+u(x_t, t, s) = \frac{1}{t - s} \int_s^t v(x_\tau, \tau)\thinspace d\tau.
+$$
+
+One evaluation of $u$ then crosses the whole interval, because
+$x_s = x_t - (t - s)\thinspace u(x_t, t, s)$. Multiplying the definition by
+$t - s$ and differentiating with respect to $t$ along the trajectory gives the
+**MeanFlow identity**:
+
+$$
+u(x_t, t, s) = v(x_t, t) - (t - s)\frac{d}{dt} u(x_t, t, s), \qquad
+\frac{d}{dt} u(x_t, t, s) = \partial_x u(x_t, t, s)\thinspace v(x_t, t) +
+\partial_t u(x_t, t, s).
+$$
+
+### 2. Training objective
+
+`MeanFlowModel` and `ConditionalMeanFlowModel` turn the identity into a
+regression problem. A single `jax.jvp` call along the tangent $(v_t, 1, 0)$
+evaluates $\frac{d}{dt} u_\theta$, which gives the target
+
+$$
+u_{\mathrm{tgt}} = \mathrm{sg}\Big(v_t - (t - s)\frac{d}{dt} u_\theta(x_t, t, s)\Big).
+$$
+
+The loss weights the squared error of each sample adaptively. With $m_b$ the
+mean squared error of sample $b$ over its non-batch axes,
+
+$$
+\mathcal{L}_{\mathrm{MF}}(\theta) = \mathbb{E}_b\left[
+  \frac{m_b}{\mathrm{sg}\big((m_b + \epsilon)^p\big)}
+\right], \qquad
+m_b = \mathrm{mean}\big((u_\theta - u_{\mathrm{tgt}})_b^2\big).
+$$
+
+`flow_map.adaptive_weighted_loss` implements it, with $p$ set by `norm_power`
+(default `1.0`) and the stabilizer $\epsilon$ by `norm_regularization` (default
+`1e-2`).
+
+### 3. Time sampling
+
+`flow_map.time_sampler_mean_flow` draws pairs $(t, s)$ with $t \ge s$. A
+fraction `diagonal_sampling_rate` of them (default `0.25`) has $s = t$, which
+trains the boundary condition $u_\theta(x_t, t, t) = v(x_t, t)$. Times are
+uniform by default. To use logit-normal times, pass
+`flow_map.logit_normal_dist` as the `time_sampling` argument of the sampler.
+
+### 4. Symmetric variant
+
+`ConditionalSymmetricMeanFlowModel` adds a second target. Differentiating with
+respect to the lower time $s$ gives the complementary identity
+
+$$
+u(x_t, t, s) = v(x_s, s) + (t - s)\thinspace \partial_s u(x_t, t, s).
+$$
+
+The model computes both derivatives from one `jax.linearize` pass, averages the
+two squared errors of each sample, and applies the same adaptive weight.
+
+The second target evaluates the velocity at the interpolant state $x_s$. This is
+exact only if interpolant paths do not cross. When they do, the exact identity
+needs the state on the ODE trajectory, $x_t - (t - s)\thinspace u(x_t, t, s)$.
+
+### 5. Sampling
+
+`flow_map.sample_backward_mean_flow` starts from noise $x_1$ and steps through
+the times $1 = \tau_0 > \tau_1 > \dots > \tau_K = 0$:
+
+$$
+x^{(k + 1)} = x^{(k)} - (\tau_k - \tau_{k + 1})\thinspace
+u_\theta\big(x^{(k)}, \tau_k, \tau_{k + 1} \mid c\big), \qquad
+x^{(0)} = x_1,
+$$
+
+where $c$ is the optional conditioning. With $K = 1$, this reduces to
+$x_0 = x_1 - u_\theta(x_1, 1, 0 \mid c)$.
+
+## Code Map
+
+| File | Contents |
+| :--- | :--- |
+| `models.py` | Re-exports the MeanFlow models, `RescaledMeanFlowUNet`, and the time samplers. |
+| `trainers.py` | Re-exports `MeanFlowTrainer`, `DistributedMeanFlowTrainer`, and `MeanFlowTrainState`. |
+| `plot_figures.py` | `PlotSamples`, a TensorBoard callback for 2-D samples. |
+| `configs/config_1d.py` | Configuration of the 1-D class-conditional demo. |
+| `colab/demo_mean_flow.ipynb` | The 1-D demo notebook. |
+| `colabs/mean_flow_demo_mnist.ipynb` | The MNIST tutorial notebook. |
 
 ## References
 
 1. Zhengyang Geng, Mingyang Deng, Xingjian Bai, J. Zico Kolter, and Kaiming He.
    *Mean Flows for One-step Generative Modeling*. NeurIPS 2025
-   (`arXiv:2505.13447`).
-2. Nicholas M. Boffi, Michael S. Albergo, and Eric Vanden-Eijnden. *Flow Map
+   ([arXiv:2505.13447](https://arxiv.org/abs/2505.13447)).
+2. Zhengyang Geng, Yiyang Lu, Zongze Wu, Eli Shechtman, J. Zico Kolter, and
+   Kaiming He. *Improved Mean Flows: On the Challenges of Fastforward
+   Generative Models*. CVPR 2026
+   ([arXiv:2512.02012](https://arxiv.org/abs/2512.02012)).
+3. Nicholas M. Boffi, Michael S. Albergo, and Eric Vanden-Eijnden. *Flow Map
    Matching with Stochastic Interpolants: A Mathematical Framework for
-   Consistency Models*. 2024 (`arXiv:2406.07507`).
-3. Nicholas M. Boffi, Michael S. Albergo, and Eric Vanden-Eijnden. *How to
+   Consistency Models*. 2024
+   ([arXiv:2406.07507](https://arxiv.org/abs/2406.07507)).
+4. Nicholas M. Boffi, Michael S. Albergo, and Eric Vanden-Eijnden. *How to
    Build a Consistency Model: Learning Flow Maps via Self-Distillation*. 2025
-   (`arXiv:2505.18825`).
+   ([arXiv:2505.18825](https://arxiv.org/abs/2505.18825)).
