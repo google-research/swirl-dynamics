@@ -105,7 +105,7 @@ class DenoisingModelsTest(parameterized.TestCase):
         rng=jax.random.PRNGKey(1),
         mutables={},
     )
-    self.assertTrue(np.isfinite(loss))
+    self.assertTrue(np.isfinite(loss))  # pyrefly: ignore[no-matching-overload]
     self.assertIn("loss", train_metric)
 
     eval_metric = jax.jit(model.eval_fn)(
@@ -154,7 +154,7 @@ class DenoisingModelsTest(parameterized.TestCase):
         rng=jax.random.PRNGKey(3),
         mutables={"batch_stats": variables["batch_stats"]},
     )
-    self.assertTrue(np.isfinite(loss))
+    self.assertTrue(np.isfinite(loss))  # pyrefly: ignore[no-matching-overload]
     self.assertFalse(
         np.allclose(
             init_mean, updated_mutables["batch_stats"]["BatchNorm_0"]["mean"]
@@ -182,7 +182,7 @@ class DenoisingModelsTest(parameterized.TestCase):
         rng=jax.random.PRNGKey(1),
         mutables={},
     )
-    self.assertTrue(np.isfinite(loss))
+    self.assertTrue(np.isfinite(loss))  # pyrefly: ignore[no-matching-overload]
     eval_metrics = jax.jit(model.eval_fn)(
         variables, batch, jax.random.PRNGKey(2)
     )

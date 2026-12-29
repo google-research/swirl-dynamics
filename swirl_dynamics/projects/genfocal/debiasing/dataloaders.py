@@ -764,7 +764,7 @@ class DataSourceEnsembleWithClimatologyOffset(CommonSourceEnsemble):
 
     member = self._indexes[idx_member]
     date_output = self._common_time_array[idx_time]
-    date_input = _add_yearly_offset(date_output, self.offset[idx_year])
+    date_input = _add_yearly_offset(date_output, self.offset[idx_year])  # pyrefly: ignore[bad-argument-type]
 
     # If the date is not in the range of the lens2 data, we use the era5 date
     if (

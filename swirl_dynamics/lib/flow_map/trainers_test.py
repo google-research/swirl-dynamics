@@ -176,7 +176,7 @@ class FlowMapTrainersTest(parameterized.TestCase):
         "train_loss_v",
     ):
       self.assertIn(key, computed_train)
-      self.assertTrue(np.isfinite(computed_train[key]))
+      self.assertTrue(np.isfinite(computed_train[key]))  # pyrefly: ignore[no-matching-overload]
     self.assertIn("eval_loss", computed_eval)
 
     # Check exact forward map x + (t - s) * u_theta(x, t, s, cond).
@@ -270,8 +270,8 @@ class FlowMapTrainersTest(parameterized.TestCase):
     )
     single_train = single.train(iter([batch]), num_steps=1).compute()
     single_eval = single.eval(iter([batch]), num_steps=1).compute()
-    self.assertTrue(np.isfinite(single_train["train_loss"]))
-    self.assertTrue(np.isfinite(single_eval["eval_loss"]))
+    self.assertTrue(np.isfinite(single_train["train_loss"]))  # pyrefly: ignore[no-matching-overload]
+    self.assertTrue(np.isfinite(single_eval["eval_loss"]))  # pyrefly: ignore[no-matching-overload]
     infer_fn = single_cls.inference_fn_from_state_dict(
         single.train_state, net, use_ema=True
     )
@@ -285,8 +285,8 @@ class FlowMapTrainersTest(parameterized.TestCase):
     )
     dist_train = dist.train(iter([batch]), num_steps=1).compute()
     dist_eval = dist.eval(iter([batch]), num_steps=1).compute()
-    self.assertTrue(np.isfinite(dist_train["train_loss"]))
-    self.assertTrue(np.isfinite(dist_eval["eval_loss"]))
+    self.assertTrue(np.isfinite(dist_train["train_loss"]))  # pyrefly: ignore[no-matching-overload]
+    self.assertTrue(np.isfinite(dist_eval["eval_loss"]))  # pyrefly: ignore[no-matching-overload]
     self.assertEqual(dist.train_state.step.shape, (num_devices,))
     unrep = flax.jax_utils.unreplicate(dist.train_state)
     self.assertEqual(int(unrep.step), 1)

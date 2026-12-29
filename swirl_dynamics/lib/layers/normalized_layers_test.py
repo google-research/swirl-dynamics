@@ -116,8 +116,8 @@ class NormalizedLayersTest(parameterized.TestCase):
         rtol=1e-6,
     )
     values = fn(jnp.array([[jnp.nan, 0.0], [jnp.inf, 0.0]]))
-    self.assertTrue(np.isnan(values[0, 0]))
-    self.assertTrue(np.isinf(values[1, 0]))
+    self.assertTrue(np.isnan(values[0, 0]))  # pyrefly: ignore[no-matching-overload]
+    self.assertTrue(np.isinf(values[1, 0]))  # pyrefly: ignore[no-matching-overload]
 
   def test_bfloat16_zero_inputs_with_float32_accumulation(self):
     x = jnp.zeros((2, 3), dtype=jnp.bfloat16)

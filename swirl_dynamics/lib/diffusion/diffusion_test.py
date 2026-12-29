@@ -89,7 +89,7 @@ class DiffusionTest(parameterized.TestCase):
     sigma = schedule(clip_max=100.0)
     logsnr = diffusion.sigma2logsnr(sigma)
     self.assertTrue(jnp.isinf(logsnr(0.0)))
-    self.assertAlmostEqual(logsnr(1.0), -2 * np.log(100), places=3)
+    self.assertAlmostEqual(logsnr(1.0), -2 * np.log(100), places=3)  # pyrefly: ignore[no-matching-overload]
 
     sigma2 = diffusion.logsnr2sigma(logsnr)
     test_points = np.random.default_rng(345).uniform(0.05, 1.0, size=(10,))
